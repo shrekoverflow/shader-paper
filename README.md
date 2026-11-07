@@ -10,17 +10,26 @@ https://github.com/user-attachments/assets/ae5789e4-b145-42d4-aa5e-3b1cea606b44
 
 ## The collection
 
-Eight included wallpapers: **Fable 5**, **GPT6-Astra**, **GPT6-Astra-II**, **Ink**, **Light**, **Weather**, **Portal**, and **Flight**.
+Nine included wallpapers: **Fable 5**, **GPT6-Astra**, **GPT6-Astra-II**, **Ink**, **Light**, **Weather**, **Portal**, **Flight**, and **ARES**.
 
 | Portal | Flight |
 | --- | --- |
 | ![Portal](docs/previews/Portal.png) | ![Flight](docs/previews/Flight.png) |
 | The [WorkOS](https://workos.com/) mark sculpted in magnesium: fine bead-blasted faces, precise chamfers, brushed cut walls, directional daylight with silver and blue edge highlights, a dark evening studio, restrained pink, violet, and blue reflections, and a gentle turn accompanied by a drifting camera. | Tiny airliners crossing sunlit cloud banks, leaving fine trails that slowly dissolve. |
 
+| ARES |
+| --- |
+| ![ARES](docs/previews/ARES.png) |
+| A point-down gunmetal sword with a faceted pommel, a helically carved grip, a pierced keyhole guard, and overlapping flame-shaped blades. Closed 3D steel has broad satin sword faces, hollow-ground shoulders and fins, tapered ring ends, and chased grooves. Finer forged grain, dark crown rims, and selective silver highlights give the steel a stark satin finish. Reference-derived finish and generated microtexture catch slowly sweeping studio glints. Translucent crimson energy breathes through the fuller and blade gaps, with curling pale flares, soft halos, and red light spilling onto the steel. A thin crimson mist slowly curls behind the blade and fins, catching their red light while leaving the steel clear. Sheer crimson silk flows behind the rigid sculpture with traveling folds, sideways curl, and slowly turning crease highlights. Its textures, reflection mesh and acceleration data ship beside the shader in `ARES.shaderdata`. |
+
 | Ink | Light | Weather |
 | --- | --- | --- |
 | ![Ink](docs/previews/Ink.png) | ![Light](docs/previews/Light.png) | ![Weather](docs/previews/Weather.png) |
 | Graphite finding paths through paper. | A quiet caustic cast by unseen glass. | Mist passing through a small landscape. |
+
+ARES uses MetalFX spatial upscaling while animating, with an internal resolution no lower than half the display’s native width and height (1440p on a 5K display). During upscaled animation, ARES uses fewer spatial lighting samples on broad surfaces while retaining extra samples on its sharp cuts. Geometry, reflections, glow, silk and mist remain live. Paused frames use the original full-detail shader at native resolution. If MetalFX is unavailable or cannot initialize, ARES renders natively.
+
+ARES needs about a minute of one-time GPU compilation on a new Mac or macOS version. The wallpaper shows its preview still meanwhile, then begins moving. The compiled code is kept in the extension's cache, so later launches start immediately.
 
 The artwork renders directly from its saved time. There is no recorded loop in the native wallpaper app. Once motion settles, its animation timer stops. Flight and Portal refresh their lighting about once a minute while their motion stays still; other wallpapers retain the exact settled frame. Lighting follows an artistic daily schedule, without location access or a sunrise calculation. Portal eases into daylight from 06:30 to 09:00 and back to night from 17:00 to 20:30, using your Mac’s local time. Sleep and inactive surfaces stop these lighting updates too.
 
@@ -57,9 +66,9 @@ Packaging does not install, register, or select a wallpaper. Source-build instru
 bash scripts/test.sh
 ```
 
-Builds compile and render every selected shader at two times and aspect ratios. Tests check clock easing, exact pause and resume, native-resolution settling, measured animation scaling and recovery, retained display frames with no active rendering timer, and wallpaper selection/restore behavior using fixtures.
+Builds compile and render every selected shader at two times and aspect ratios. Tests check clock easing, exact pause and resume, native-resolution settling, measured animation scaling and recovery, the ARES MetalFX quality limit and fallback, retained display frames with no active rendering timer, and wallpaper selection/restore behavior using fixtures.
 
-To measure rendering on your Mac, run `bash scripts/benchmark.sh`. It measures all eight wallpapers at 1440p, 4K, 5K, and attached displays' backing resolutions. The report at `build/native/render-benchmark.json` separates GPU time from complete frame-rendering time; it excludes the display compositor. Benchmarking does not select or install a wallpaper.
+To measure rendering on your Mac, run `bash scripts/benchmark.sh`. It measures full native rendering for all nine wallpapers at 1440p, 4K, 5K, and attached displays' backing resolutions, without adaptive downscaling or MetalFX. The report at `build/native/render-benchmark.json` separates GPU time from complete frame-rendering time; it excludes the display compositor. Benchmarking does not select or install a wallpaper.
 
 | Location | Purpose |
 | --- | --- |
@@ -72,6 +81,6 @@ To measure rendering on your Mac, run `bash scripts/benchmark.sh`. It measures a
 
 Rendering starts at the display surface's native backing resolution. Animation targets 30 fps, or 15 in Low Power Mode. If measured frame times consistently exceed that budget, the renderer reduces animation resolution and restores detail when sustained headroom returns. Once motion settles, the desktop retains a full native-resolution frame. Lock/unlock changes motion over two seconds. Sleep and Reduce Motion pause immediately. The renderer converts half-float artwork to SDR for display.
 
-Shader entry points are `vertex_main` and `fragment_main`, with a `Float` animation time at fragment buffer 0 and an optional `Float` local hour at fragment buffer 1. Build thumbnails use fixed noon lighting. See [architecture](docs/architecture.md) and the [artwork review](docs/studies/README.md).
+Shader entry points are `vertex_main` and `fragment_main`, with a `Float` animation time at fragment buffer 0 and an optional `Float` local hour at fragment buffer 1. ARES also provides `fragment_ares_animation`, used only for reduced-resolution MetalFX frames. A shader may declare a binary data file on its first line (`// shader-paper-data: NAME.shaderdata BYTES SHA256`); it is verified and bound at fragment buffer 2. `scripts/split_shader_data.py` moves large constant tables out of a shader into such a file without changing its output. The extension compiles shaders in the background and saves their GPU code; build and test tools never write that cache. Native frames and build thumbnails use `fragment_main`; thumbnails use fixed noon lighting. See [architecture](docs/architecture.md) and the [artwork review](docs/studies/README.md).
 
 Shader Paper grew out of [A Visual Meditation on Thinking](https://github.com/kanalo-shrek/a-visual-meditation). That project retains the original model experiment. Source history and third-party attributions are documented in [NOTICE.md](NOTICE.md).

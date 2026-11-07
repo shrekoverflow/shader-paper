@@ -61,6 +61,9 @@ for bundle in "$app" "$ext"; do
     [[ -n "$shader" ]] || continue
     [[ -s "$bundle/Contents/Resources/shaders/$shader.shader" ]] || fail "Missing bundled shader: $shader"
     cmp -s "$repo/Resources/shaders/$shader.shader" "$bundle/Contents/Resources/shaders/$shader.shader" || fail "The bundled $shader shader is stale. Rebuild before packaging."
+    if [[ -f "$repo/Resources/shaders/$shader.shaderdata" ]]; then
+      cmp -s "$repo/Resources/shaders/$shader.shaderdata" "$bundle/Contents/Resources/shaders/$shader.shaderdata" || fail "The bundled $shader data is missing or stale. Rebuild before packaging."
+    fi
     [[ -s "$bundle/Contents/Resources/Previews/$shader.png" ]] || fail "Missing bundled preview: $shader"
   done < "$repo/Resources/Shaders.txt"
 done

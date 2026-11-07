@@ -26,72 +26,92 @@ enum LocalDaylight {
 /// The half-float artwork is converted into an IOSurface-backed display frame
 /// that remains valid in WallpaperAgent after the renderer's timer stops.
 final class ShaderKernel {
-    let device: MTLDevice
+    let program: ShaderProgram
+    var device: MTLDevice { program.device }
     let queue: MTLCommandQueue
-    let usesLocalTime: Bool
+    var usesLocalTime: Bool { program.usesLocalTime }
     private(set) var lastGPUSeconds: TimeInterval = 0
-    private let artPipeline: MTLRenderPipelineState
-    private let displayPipeline: MTLRenderPipelineState
+    private(set) var lastRenderSize = CGSize.zero
+    private(set) var lastFrameUsedSpatialUpscaling = false
+    private let allowsSpatialUpscaling: Bool
+    private let makeSpatialScaler: SpatialUpscaling.ScalerFactory
+    private var spatialUpscalingFailed = false
+    var canSpatiallyUpscale: Bool { allowsSpatialUpscaling && !spatialUpscalingFailed }
+    private var artPipeline: MTLRenderPipelineState { program.artPipeline }
+    private var animationPipeline: MTLRenderPipelineState? { program.animationPipeline }
+    private var displayPipeline: MTLRenderPipelineState { program.displayPipeline }
     private var cache: CVMetalTextureCache!
     private var pool: CVPixelBufferPool!
     private var art: MTLTexture!
     private var dimensions = CGSize.zero
+    private var renderDimensions = CGSize.zero
+    private var upscaling: SpatialUpscaling?
 
-    init(source: URL) throws {
-        guard let device = MTLCreateSystemDefaultDevice(), let queue = device.makeCommandQueue() else {
-            throw failure("Metal is unavailable")
-        }
-        self.device = device; self.queue = queue
-        let library = try device.makeLibrary(source: String(contentsOf: source, encoding: .utf8), options: nil)
-        func pipeline(_ lib: MTLLibrary, _ vertex: String, _ fragment: String, _ pixel: MTLPixelFormat,
-                      reflection: inout MTLRenderPipelineReflection?) throws -> MTLRenderPipelineState {
-            let d = MTLRenderPipelineDescriptor()
-            d.vertexFunction = lib.makeFunction(name: vertex)
-            d.fragmentFunction = lib.makeFunction(name: fragment)
-            d.colorAttachments[0].pixelFormat = pixel
-            return try device.makeRenderPipelineState(descriptor: d, options: .bindingInfo, reflection: &reflection)
-        }
-        var artReflection: MTLRenderPipelineReflection?
-        artPipeline = try pipeline(library, "vertex_main", "fragment_main", .rgba16Float, reflection: &artReflection)
-        usesLocalTime = artReflection?.fragmentBindings.contains { $0.type == .buffer && $0.index == 1 && $0.isUsed } ?? false
-        let conversion = try device.makeLibrary(source: """
-        #include <metal_stdlib>
-        using namespace metal;
-        struct V { float4 position [[position]]; };
-        vertex V display_vertex(uint id [[vertex_id]]) {
-            float2 uv = float2(float((id << 1u) & 2u), float(id & 2u));
-            return {float4(uv * 2.0 - 1.0, 0, 1)};
-        }
-        fragment float4 display_fragment(V in [[stage_in]], texture2d<float> art [[texture(0)]]) {
-            float3 c = max(art.read(uint2(in.position.xy)).rgb, 0.0);
-            // Preserve SDR values; compress only overbright highlights. The
-            // desktop surface is SDR, whereas DriftView also offers EDR output.
-            c /= max(1.0, max(c.r, max(c.g, c.b)));
-            return float4(c, 1);
-        }
-        """, options: nil)
-        var displayReflection: MTLRenderPipelineReflection?
-        displayPipeline = try pipeline(conversion, "display_vertex", "display_fragment", .bgra8Unorm_srgb, reflection: &displayReflection)
-        guard CVMetalTextureCacheCreate(nil, nil, device, nil, &cache) == kCVReturnSuccess else {
+    convenience init(source: URL, allowsSpatialUpscaling: Bool = false,
+                     makeSpatialScaler: @escaping SpatialUpscaling.ScalerFactory = SpatialUpscaling.makeScaler) throws {
+        try self.init(program: ShaderProgram(source: source, includeAnimationPipeline: allowsSpatialUpscaling),
+                      allowsSpatialUpscaling: allowsSpatialUpscaling, makeSpatialScaler: makeSpatialScaler)
+    }
+
+    init(program: ShaderProgram, allowsSpatialUpscaling: Bool = false,
+         makeSpatialScaler: @escaping SpatialUpscaling.ScalerFactory = SpatialUpscaling.makeScaler) throws {
+        self.program = program
+        self.allowsSpatialUpscaling = allowsSpatialUpscaling
+        self.makeSpatialScaler = makeSpatialScaler
+        guard let queue = program.device.makeCommandQueue() else { throw failure("Metal is unavailable") }
+        self.queue = queue
+        guard CVMetalTextureCacheCreate(nil, nil, program.device, nil, &cache) == kCVReturnSuccess else {
             throw failure("Could not create a shared display surface")
         }
     }
 
-    func frame(time: Double, size: CGSize, localHour: Float = 12) throws -> CVPixelBuffer {
+    func frame(time: Double, size: CGSize, localHour: Float = 12,
+               renderSize: CGSize? = nil) throws -> CVPixelBuffer {
         let w = max(2, Int(size.width)), h = max(2, Int(size.height))
-        if dimensions != CGSize(width: w, height: h) {
-            dimensions = CGSize(width: w, height: h)
-            let d = MTLTextureDescriptor.texture2DDescriptor(pixelFormat: .rgba16Float, width: w, height: h, mipmapped: false)
-            d.usage = [.renderTarget, .shaderRead]; d.storageMode = .private
-            art = device.makeTexture(descriptor: d)
-            guard art != nil else { throw failure("Could not allocate shader surface") }
-            let attributes: [String: Any] = [kCVPixelBufferWidthKey as String: w, kCVPixelBufferHeightKey as String: h,
-                kCVPixelBufferPixelFormatTypeKey as String: kCVPixelFormatType_32BGRA,
-                kCVPixelBufferMetalCompatibilityKey as String: true,
-                kCVPixelBufferIOSurfacePropertiesKey as String: [:]]
-            guard CVPixelBufferPoolCreate(nil, nil, attributes as CFDictionary, &pool) == kCVReturnSuccess else {
-                throw failure("Could not allocate display frames")
+        let outputSize = CGSize(width: w, height: h)
+        var inputSize = outputSize
+        if canSpatiallyUpscale, let renderSize, renderSize.width.isFinite, renderSize.height.isFinite {
+            // Enforce the 2x ceiling here too, including odd pixel dimensions.
+            // Use one scale for both axes so a resize cannot stretch the artwork.
+            let scale = min(1, max(0.5, min(renderSize.width / outputSize.width,
+                                          renderSize.height / outputSize.height)))
+            inputSize = CGSize(width: max(2, max((w + 1) / 2, Int((outputSize.width * scale).rounded()))),
+                               height: max(2, max((h + 1) / 2, Int((outputSize.height * scale).rounded()))))
+        }
+        if dimensions != outputSize || renderDimensions != inputSize {
+            var nextUpscaling: SpatialUpscaling?
+            if inputSize != outputSize {
+                nextUpscaling = SpatialUpscaling(device: device, inputSize: inputSize,
+                    outputSize: outputSize, makeScaler: makeSpatialScaler)
+                if nextUpscaling == nil {
+                    // Unsupported devices and resource/setup failures retain full
+                    // native detail. Do not retry scaler creation on every frame.
+                    spatialUpscalingFailed = true
+                    inputSize = outputSize
+                }
             }
+            let nextArt: MTLTexture?
+            if let nextUpscaling { nextArt = nextUpscaling.input }
+            else {
+                let d = MTLTextureDescriptor.texture2DDescriptor(pixelFormat: .rgba16Float,
+                    width: Int(inputSize.width), height: Int(inputSize.height), mipmapped: false)
+                d.usage = [.renderTarget, .shaderRead]; d.storageMode = .private
+                nextArt = device.makeTexture(descriptor: d)
+            }
+            guard let nextArt else { throw failure("Could not allocate shader surface") }
+            if dimensions != outputSize {
+                let attributes: [String: Any] = [kCVPixelBufferWidthKey as String: w, kCVPixelBufferHeightKey as String: h,
+                    kCVPixelBufferPixelFormatTypeKey as String: kCVPixelFormatType_32BGRA,
+                    kCVPixelBufferMetalCompatibilityKey as String: true,
+                    kCVPixelBufferIOSurfacePropertiesKey as String: [:]]
+                var nextPool: CVPixelBufferPool?
+                guard CVPixelBufferPoolCreate(nil, nil, attributes as CFDictionary, &nextPool) == kCVReturnSuccess,
+                      let nextPool else { throw failure("Could not allocate display frames") }
+                pool = nextPool
+            }
+            // Publish the configuration only after all allocations succeed.
+            art = nextArt; upscaling = nextUpscaling
+            dimensions = outputSize; renderDimensions = inputSize
         }
         var pixel: CVPixelBuffer?
         guard CVPixelBufferPoolCreatePixelBuffer(nil, pool, &pixel) == kCVReturnSuccess, let pixel else {
@@ -109,20 +129,24 @@ final class ShaderKernel {
         guard let encoder = command.makeRenderCommandEncoder(descriptor: pass) else { throw failure("Could not encode shader") }
         var t = Float(time)
         var hour = LocalDaylight.normalized(localHour)
-        encoder.setRenderPipelineState(artPipeline)
+        encoder.setRenderPipelineState(upscaling != nil ? (animationPipeline ?? artPipeline) : artPipeline)
         encoder.setFragmentBytes(&t, length: 4, index: 0)
         encoder.setFragmentBytes(&hour, length: 4, index: 1)
+        if let data = program.data { encoder.setFragmentBuffer(data, offset: 0, index: 2) }
         encoder.drawPrimitives(type: .triangle, vertexStart: 0, vertexCount: 3)
         encoder.endEncoding()
+        upscaling?.encode(commandBuffer: command)
         pass.colorAttachments[0].texture = texture
         guard let finish = command.makeRenderCommandEncoder(descriptor: pass) else { throw failure("Could not finish frame") }
         finish.setRenderPipelineState(displayPipeline)
-        finish.setFragmentTexture(art, index: 0)
+        finish.setFragmentTexture(upscaling?.output ?? art, index: 0)
         finish.drawPrimitives(type: .triangle, vertexStart: 0, vertexCount: 3)
         finish.endEncoding()
         command.commit(); command.waitUntilCompleted()
         if let error = command.error { throw error }
         lastGPUSeconds = max(0, command.gpuEndTime - command.gpuStartTime)
+        lastRenderSize = renderDimensions
+        lastFrameUsedSpatialUpscaling = upscaling != nil
         CVBufferSetAttachment(pixel, kCVImageBufferCGColorSpaceKey, CGColorSpace(name: CGColorSpace.sRGB)!, .shouldPropagate)
         return pixel
     }
@@ -133,6 +157,7 @@ final class ShaderRenderer {
     let clock: MotionClock
     let layer = AVSampleBufferDisplayLayer()
     private let kernel: ShaderKernel
+    private let usesSpatialUpscaling: Bool
     private var timer: DispatchSourceTimer?
     private var daylightTimer: DispatchSourceTimer?
     private let daylightHour: () -> Float
@@ -142,18 +167,38 @@ final class ShaderRenderer {
     var onFrame: (() -> Void)?
     var onError: ((Error) -> Void)?
     private(set) var pixelSize: CGSize
+    // Display frames may be native-sized even when their artwork was upscaled.
+    private(set) var renderPixelSize: CGSize
+    var isSpatiallyUpscaled: Bool { kernel.lastFrameUsedSpatialUpscaling }
     var resolution: RenderResolution
     var nativePixelSize: CGSize { resolution.nativeSize }
 
+    static func usesSpatialUpscaling(_ entry: ShaderEntry) -> Bool { entry.id == "ARES" }
+
+    /// Compiles the program for an entry. Slow for large artwork, so callers that
+    /// must answer promptly (the extension) run it off the main queue and share it.
+    static func makeProgram(for entry: ShaderEntry, pipelineCache: URL? = nil) throws -> ShaderProgram {
+        try ShaderProgram(source: entry.sourceURL, includeAnimationPipeline: usesSpatialUpscaling(entry),
+                          pipelineCache: pipelineCache)
+    }
+
     init(entry: ShaderEntry, clock: MotionClock, root: CALayer, scale: CGFloat,
-         daylightHour: @escaping () -> Float = { LocalDaylight.hour() }) throws {
+         program: ShaderProgram? = nil,
+         daylightHour: @escaping () -> Float = { LocalDaylight.hour() },
+         makeSpatialScaler: @escaping SpatialUpscaling.ScalerFactory = SpatialUpscaling.makeScaler) throws {
         self.entry = entry; self.clock = clock
         self.daylightHour = daylightHour
         // Each destination owns its pool; differently sized Spaces and picker
         // previews must not continually replace one another's render textures.
-        kernel = try ShaderKernel(source: entry.sourceURL)
-        resolution = RenderResolution(bounds: root.bounds.size, backingScale: scale)
+        // The compiled program itself is immutable and may be shared.
+        usesSpatialUpscaling = Self.usesSpatialUpscaling(entry)
+        kernel = try ShaderKernel(program: program ?? Self.makeProgram(for: entry),
+                                  allowsSpatialUpscaling: usesSpatialUpscaling,
+                                  makeSpatialScaler: makeSpatialScaler)
+        resolution = RenderResolution(bounds: root.bounds.size, backingScale: scale,
+                                      minimumScale: usesSpatialUpscaling ? 0.5 : 0.25)
         pixelSize = resolution.nativeSize
+        renderPixelSize = resolution.nativeSize
         layer.frame = root.bounds
         layer.contentsScale = scale
         layer.videoGravity = .resizeAspectFill
@@ -167,7 +212,8 @@ final class ShaderRenderer {
     @discardableResult
     private func presentFrame(size: CGSize) throws -> TimeInterval {
         let start = CACurrentMediaTime()
-        let pixel = try kernel.frame(time: clock.value, size: size, localHour: daylightHour())
+        let outputSize = usesSpatialUpscaling ? nativePixelSize : size
+        let pixel = try kernel.frame(time: clock.value, size: outputSize, localHour: daylightHour(), renderSize: size)
         var format: CMVideoFormatDescription?
         guard CMVideoFormatDescriptionCreateForImageBuffer(allocator: nil, imageBuffer: pixel, formatDescriptionOut: &format) == noErr,
               let format else { throw failure("Could not describe display frame") }
@@ -179,7 +225,8 @@ final class ShaderRenderer {
         (attachments[0] as! NSMutableDictionary)[kCMSampleAttachmentKey_DisplayImmediately] = true
         if layer.sampleBufferRenderer.status == .failed { layer.flush() }
         layer.enqueue(sample)
-        pixelSize = size
+        pixelSize = outputSize
+        renderPixelSize = kernel.lastRenderSize
         lastFrame = pixel
         frameCount += 1
         CATransaction.flush()
@@ -194,13 +241,14 @@ final class ShaderRenderer {
             stop()
             onSettled?()
         } else {
-            let seconds = try presentFrame(size: resolution.animationSize)
+            let size = usesSpatialUpscaling && !kernel.canSpatiallyUpscale ? nativePixelSize : resolution.animationSize
+            let seconds = try presentFrame(size: size)
             resolution.recordFrame(seconds: seconds)
         }
         onFrame?()
     }
     func restoreNativeFrame() {
-        guard !isRendering && pixelSize != nativePixelSize else { return }
+        guard !isRendering && (pixelSize != nativePixelSize || renderPixelSize != nativePixelSize) else { return }
         do { try draw() }
         catch { setDaylightUpdatesEnabled(false); onError?(error) }
     }

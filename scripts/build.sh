@@ -22,6 +22,10 @@ for bundle in "$app" "$ext"; do
   while IFS= read -r shader || [[ -n "$shader" ]]; do
     [[ -n "$shader" ]] || continue
     cp "$repo/Resources/shaders/$shader.shader" "$bundle/Contents/Resources/shaders/"
+    # A shader may declare binary data beside it (see scripts/split_shader_data.py).
+    if [[ -f "$repo/Resources/shaders/$shader.shaderdata" ]]; then
+      cp "$repo/Resources/shaders/$shader.shaderdata" "$bundle/Contents/Resources/shaders/"
+    fi
   done < "$repo/Resources/Shaders.txt"
 done
 # Match Xcode's ExtensionKit target entry point. AppExtension.main() registers
@@ -30,12 +34,12 @@ xcrun swiftc "${common[@]}" -parse-as-library -application-extension -Xlinker -e
   -import-objc-header "$repo/Sources/Extension/WallpaperBridge.h" \
   "$repo"/Sources/Shared/*.swift "$repo"/Sources/Extension/*.swift \
   -o "$ext/Contents/MacOS/MeditationExtension" \
-  -framework AppKit -framework Metal -framework AVFoundation -framework IOSurface -framework QuartzCore -framework ExtensionFoundation -framework Security
+  -framework AppKit -framework Metal -framework MetalFX -framework AVFoundation -framework IOSurface -framework QuartzCore -framework ExtensionFoundation -framework Security
 xcrun swiftc "${common[@]}" -parse-as-library "$repo/Sources/Shared/ShaderLibrary.swift" \
   "$repo"/Sources/App/*.swift -o "$app/Contents/MacOS/VisualMeditation" -framework SwiftUI -framework AppKit
 if [[ "${1:-}" != "--reuse-previews" ]]; then
   xcrun swiftc "${common[@]}" -parse-as-library "$repo"/Sources/Shared/*.swift \
-    "$repo/Tests/RenderLibrary.swift" -o "$out/render-library" -framework AppKit -framework Metal -framework AVFoundation
+    "$repo/Tests/RenderLibrary.swift" -o "$out/render-library" -framework AppKit -framework Metal -framework MetalFX -framework AVFoundation
   "$out/render-library" "$app/Contents/Resources" "$out/Previews"
 fi
 for bundle in "$app" "$ext"; do
