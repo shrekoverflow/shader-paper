@@ -34,12 +34,12 @@ xcrun swiftc "${common[@]}" -parse-as-library -application-extension -Xlinker -e
   -import-objc-header "$repo/Sources/Extension/WallpaperBridge.h" \
   "$repo"/Sources/Shared/*.swift "$repo"/Sources/Extension/*.swift \
   -o "$ext/Contents/MacOS/MeditationExtension" \
-  -framework AppKit -framework Metal -framework MetalFX -framework AVFoundation -framework IOSurface -framework QuartzCore -framework ExtensionFoundation -framework Security
+  -framework AppKit -framework Metal -framework AVFoundation -framework IOSurface -framework QuartzCore -framework ExtensionFoundation -framework Security
 xcrun swiftc "${common[@]}" -parse-as-library "$repo/Sources/Shared/ShaderLibrary.swift" \
   "$repo"/Sources/App/*.swift -o "$app/Contents/MacOS/VisualMeditation" -framework SwiftUI -framework AppKit
 if [[ "${1:-}" != "--reuse-previews" ]]; then
   xcrun swiftc "${common[@]}" -parse-as-library "$repo"/Sources/Shared/*.swift \
-    "$repo/Tests/RenderLibrary.swift" -o "$out/render-library" -framework AppKit -framework Metal -framework MetalFX -framework AVFoundation
+    "$repo/Tests/RenderLibrary.swift" -o "$out/render-library" -framework AppKit -framework Metal -framework AVFoundation
   "$out/render-library" "$app/Contents/Resources" "$out/Previews"
 fi
 for bundle in "$app" "$ext"; do

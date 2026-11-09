@@ -3,14 +3,15 @@ import Metal
 import CryptoKit
 
 /// The compiled, immutable part of an artwork: its pipelines and optional data
-/// buffer. It is expensive to create (ARES needs tens of seconds of GPU compile
-/// on a cold Mac) but safe to share between surfaces and threads. Per-surface
+/// buffer. Large artwork can take a long time to compile on a cold Mac, but a
+/// program is immutable and safe to share between surfaces and threads. Per-surface
 /// textures and frame pools stay in ShaderKernel.
 final class ShaderProgram {
     let device: MTLDevice
     let artPipeline: MTLRenderPipelineState
-    let animationPipeline: MTLRenderPipelineState?
     let displayPipeline: MTLRenderPipelineState
+    let staticPipeline: MTLRenderPipelineState?
+    let staticFormats: [MTLPixelFormat]
     let usesLocalTime: Bool
     /// Bound at fragment buffer 2 when the shader declares a data sidecar.
     let data: MTLBuffer?
@@ -19,37 +20,51 @@ final class ShaderProgram {
 
     /// - pipelineCache: a writable directory for compiled GPU code. Without one,
     ///   pipelines compile normally and nothing is written.
-    init(source: URL, includeAnimationPipeline: Bool = false, pipelineCache: URL? = nil) throws {
+    init(source: URL, pipelineCache: URL? = nil) throws {
         guard let device = MTLCreateSystemDefaultDevice() else { throw failure("Metal is unavailable") }
         self.device = device
         let code = try String(contentsOf: source, encoding: .utf8)
+        staticFormats = try Self.parseStaticFormats(code: code)
         data = try Self.loadData(code: code, source: source, device: device)
         let library = try device.makeLibrary(source: code, options: nil)
 
-        var names = ["fragment_main"]
-        // ARES can spend fewer spatial samples while MetalFX is active. Native
-        // draws, paused frames and scaler failure always keep fragment_main.
-        if includeAnimationPipeline, library.makeFunction(name: "fragment_ares_animation") != nil {
-            names.append("fragment_ares_animation")
-        }
-        let descriptors = names.map { name -> MTLRenderPipelineDescriptor in
-            let d = MTLRenderPipelineDescriptor()
-            d.vertexFunction = library.makeFunction(name: "vertex_main")
-            d.fragmentFunction = library.makeFunction(name: name)
-            d.colorAttachments[0].pixelFormat = .rgba16Float
-            return d
-        }
+        let art = MTLRenderPipelineDescriptor()
+        art.vertexFunction = library.makeFunction(name: "vertex_main")
+        art.fragmentFunction = library.makeFunction(name: "fragment_main")
+        art.colorAttachments[0].pixelFormat = .rgba16Float
         let archive = PipelineArchive(directory: pipelineCache, name: source.deletingPathExtension().lastPathComponent,
                                       code: code, device: device)
+        var descriptors = [art]
+        if !staticFormats.isEmpty {
+            guard let function = library.makeFunction(name: "fragment_static") else {
+                throw failure("shader-paper-static requires fragment_static")
+            }
+            let cached = MTLRenderPipelineDescriptor()
+            cached.vertexFunction = art.vertexFunction
+            cached.fragmentFunction = function
+            for (index, format) in staticFormats.enumerated() {
+                cached.colorAttachments[index].pixelFormat = format
+            }
+            descriptors.append(cached)
+        }
         let (pipelines, reflections, hit) = try archive.pipelines(for: descriptors)
         artPipeline = pipelines[0]
-        animationPipeline = pipelines.count > 1 ? pipelines[1] : nil
+        staticPipeline = pipelines.count > 1 ? pipelines[1] : nil
         loadedFromArchive = hit
 
         let bindings = reflections.flatMap { $0?.fragmentBindings ?? [] }
-        usesLocalTime = bindings.contains { $0.type == .buffer && $0.index == 1 && $0.isUsed }
+        usesLocalTime = (reflections[0]?.fragmentBindings ?? []).contains { $0.type == .buffer && $0.index == 1 && $0.isUsed }
         if data == nil, bindings.contains(where: { $0.type == .buffer && $0.index == 2 && $0.isUsed }) {
             throw failure("The shader reads data at buffer(2) but declares no shader-paper-data file")
+        }
+
+        if staticPipeline != nil {
+            let staticBindings = reflections[1]?.fragmentBindings ?? []
+            guard staticBindings.filter({ $0.isUsed }).allSatisfy({
+                $0.type == .buffer && ($0.index == 2 || $0.index == 3)
+            }) else {
+                throw failure("fragment_static may read only data at buffer(2) and viewport at buffer(3)")
+            }
         }
 
         let conversion = try device.makeLibrary(source: """
@@ -73,6 +88,28 @@ final class ShaderProgram {
         display.fragmentFunction = conversion.makeFunction(name: "display_fragment")
         display.colorAttachments[0].pixelFormat = .bgra8Unorm_srgb
         displayPipeline = try device.makeRenderPipelineState(descriptor: display)
+    }
+
+    /// Only an explicit declaration in the first five physical lines opts in.
+    static func parseStaticFormats(code: String) throws -> [MTLPixelFormat] {
+        let prefix = "// shader-paper-static:"
+        let declarations = code.components(separatedBy: "\n").prefix(5)
+            .map { $0.trimmingCharacters(in: .whitespacesAndNewlines) }
+            .filter { $0.hasPrefix(prefix) }
+        guard !declarations.isEmpty else { return [] }
+        guard declarations.count == 1 else { throw failure("Duplicate shader-paper-static declaration") }
+        let names = declarations[0].dropFirst(prefix.count).split(whereSeparator: { $0.isWhitespace })
+        guard (1...4).contains(names.count) else { throw failure("shader-paper-static requires 1–4 formats") }
+        let formats: [String: MTLPixelFormat] = [
+            "rgba32Float": .rgba32Float, "rgba16Float": .rgba16Float,
+            "rg32Float": .rg32Float, "rg16Float": .rg16Float,
+            "r32Float": .r32Float, "r16Float": .r16Float,
+            "rgba8Unorm": .rgba8Unorm, "rg8Unorm": .rg8Unorm, "r8Unorm": .r8Unorm,
+            "rgb10a2Unorm": .rgb10a2Unorm, "rg11b10Float": .rg11b10Float]
+        return try names.map {
+            guard let format = formats[String($0)] else { throw failure("Unsupported static format: \($0)") }
+            return format
+        }
     }
 
     /// A first line `// shader-paper-data: NAME.shaderdata BYTES SHA256` binds that

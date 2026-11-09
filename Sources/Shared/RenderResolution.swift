@@ -4,16 +4,13 @@ import Foundation
 /// reduces it; still frames never use this adaptive size.
 struct RenderResolution {
     let nativeSize: CGSize
-    let minimumScale: CGFloat
     private(set) var scale: CGFloat = 1
     private var budget = 1.0 / 30
     private var warmupFrames = 4
     private var samples = [Double]()
     private var fastWindows = 0
 
-    init(bounds: CGSize, backingScale: CGFloat, minimumScale: CGFloat = 0.25) {
-        precondition(minimumScale.isFinite && minimumScale >= 0.25 && minimumScale <= 1)
-        self.minimumScale = minimumScale
+    init(bounds: CGSize, backingScale: CGFloat) {
         nativeSize = CGSize(width: max(2, (bounds.width * backingScale).rounded()),
                             height: max(2, (bounds.height * backingScale).rounded()))
     }
@@ -42,9 +39,9 @@ struct RenderResolution {
 
         if median > budget {
             // Aim for some presentation headroom. Limit each adjustment to
-            // half the previous dimensions and respect the artwork's quality floor.
+            // half the previous dimensions and preserve at least quarter scale.
             let ratio = max(0.5, sqrt(budget * 0.8 / median))
-            let next = max(minimumScale, scale * ratio)
+            let next = max(0.25, scale * ratio)
             fastWindows = 0
             if next < scale { scale = next; resetSamples() }
         } else if median < budget * 0.5 && scale < 1 {

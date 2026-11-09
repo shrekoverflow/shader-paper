@@ -11,17 +11,17 @@ xcrun swiftc "${common[@]}" Sources/Shared/ShaderLibrary.swift Sources/App/Wallp
   Tests/SelectionTests.swift -o build/native/test-selection -framework AppKit
 build/native/test-selection
 xcrun swiftc "${common[@]}" Sources/Shared/*.swift Tests/ResolutionTests.swift \
-  -o build/native/test-resolution -framework AppKit -framework Metal -framework MetalFX -framework AVFoundation
+  -o build/native/test-resolution -framework AppKit -framework Metal -framework AVFoundation
 build/native/test-resolution Resources
 xcrun swiftc "${common[@]}" Sources/Shared/*.swift Tests/RendererLifecycleTests.swift \
-  -o build/native/test-lifecycle -framework AppKit -framework Metal -framework MetalFX -framework AVFoundation
+  -o build/native/test-lifecycle -framework AppKit -framework Metal -framework AVFoundation
 build/native/test-lifecycle Resources
 xcrun swiftc "${common[@]}" Sources/Shared/*.swift Tests/DaylightTests.swift \
-  -o build/native/test-daylight -framework AppKit -framework Metal -framework MetalFX -framework AVFoundation
+  -o build/native/test-daylight -framework AppKit -framework Metal -framework AVFoundation
 build/native/test-daylight Resources
-xcrun swiftc "${common[@]}" Sources/Shared/*.swift Tests/UpscalingTests.swift \
-  -o build/native/test-upscaling -framework AppKit -framework Metal -framework MetalFX -framework AVFoundation
-build/native/test-upscaling
 xcrun swiftc "${common[@]}" Sources/Shared/*.swift Tests/ShaderDataTests.swift \
-  -o build/native/test-shader-data -framework AppKit -framework Metal -framework MetalFX -framework AVFoundation
+  -o build/native/test-shader-data -framework AppKit -framework Metal -framework AVFoundation
 build/native/test-shader-data
+xcrun swiftc "${common[@]}" Sources/Shared/*.swift Tests/StaticPassTests.swift \
+  -o build/native/test-static-pass -framework AppKit -framework Metal -framework AVFoundation
+build/native/test-static-pass

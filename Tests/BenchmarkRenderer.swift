@@ -24,13 +24,13 @@ import Metal
                 try autoreleasepool {
                     let kernel = try ShaderKernel(source: entry.sourceURL)
                     for i in 0..<warmups {
-                        _ = try kernel.frame(time: 18 + Double(i) / 30, size: size)
+                        _ = try kernel.frame(time: 18 + Double(i) / 30, size: size, nativeSize: size)
                     }
                     var wall = [Double](), gpu = [Double]()
                     for i in 0..<samples {
                         try autoreleasepool {
                             let start = CACurrentMediaTime()
-                            _ = try kernel.frame(time: [0.0, 18.0, 47.0][i % 3] + Double(i) / 30, size: size)
+                            _ = try kernel.frame(time: [0.0, 18.0, 47.0][i % 3] + Double(i) / 30, size: size, nativeSize: size)
                             wall.append((CACurrentMediaTime() - start) * 1000)
                             gpu.append(kernel.lastGPUSeconds * 1000)
                         }
@@ -38,6 +38,8 @@ import Metal
                     wall.sort(); gpu.sort()
                     func median(_ values: [Double]) -> Double { (values[5] + values[6]) / 2 }
                     let row: [String: Any] = ["shader": entry.id, "width": Int(size.width), "height": Int(size.height),
+                        "staticSeconds": kernel.lastStaticSeconds, "staticGPUSeconds": kernel.lastStaticGPUSeconds,
+                        "staticTileCount": kernel.lastStaticTileCount,
                         "medianWallMilliseconds": median(wall), "p95WallMilliseconds": wall[11],
                         "medianGPUMilliseconds": median(gpu), "p95GPUMilliseconds": gpu[11]]
                     rows.append(row)

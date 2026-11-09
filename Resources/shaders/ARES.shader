@@ -1,4 +1,5 @@
 // shader-paper-data: ARES.shaderdata 20491936 18ffc1f62d475c10ce5b20b50d03a19fbc787af7cf06f10b319543efd2355d5e
+// shader-paper-static: rgba16Float rgb10a2Unorm rgba8Unorm
 #include <metal_stdlib>
 using namespace metal;
 
@@ -14500,93 +14501,1281 @@ float4 sceneSample(constant uchar* aresData,float2 p,float time,float pixel,floa
     float3 emission=energyRadiance(aresData,p,surfaceZ,time,pixel,transmission);
     return float4(color*transmission+emission,1.0f-.70f*surfaceCoverage);
 }
-fragment float4 fragment_main(constant uchar* aresData [[buffer(2)]],VertexOut in [[stage_in]],constant float &time [[buffer(0)]]) {
-    float2 res=round(in.position.xy/in.uv);
-    float aspect=res.x/res.y;
-    float viewHeight=max(2.0f,1.18f/aspect);
-    float2 p=(in.uv-.5f)*float2(aspect,1)*viewHeight;
-    p.y=-p.y;
-    float pixel=viewHeight/res.y;
-    // Spatial samples resolve the polished edges and etched channels in small
-    // previews and full-resolution edges. Larger frames use distributed samples.
-    int samples=coversSculpture(p,pixel*1.2f) ? (res.y<600 ? 4 : (res.y<1400 ? 3 : 2)) : 1;
-    // Resolve the narrow mirror-like cuts on the sword, especially where
-    // the two crests converge near its tip. Their surface stays sharp; more
-    // area samples integrate highlights that would otherwise skip pixels.
-    if(p.y<.24f && p.y>-.90f && abs(p.x)<.09f) {
-        float width=swordWidth(p.y);
-        float cutDistance=min(abs(abs(p.x)-width*swordCrest(p.y)),abs(abs(p.x)-width));
-        if(cutDistance<pixel*1.25f) samples=6;
+// ===== ARES v3: cached static pass + per-frame shading =====================================
+// fragment_static renders every time-independent term ONCE per native size, supersampled exactly
+// like the original frame: closed-geometry traces, normals, relief, AO, shadows, the fin
+// reflection bounce, the studio cards, and the energy light on steel (its flow frozen at the
+// mean). Terms that follow the breathing clock are stored as a slope. fragment_main then adds
+// only what moves: the sweeping studio card and silk seen in the steel, the silk, mist, ember
+// volumes and bloom.
+constant float BREATH_MEAN=.88f;
+
+struct MSParts { float3 a; float3 b; };   // studio radiance = a + breathing*b (+ moving terms)
+
+// materialStudio without its moving terms: sweep card removed; silk only at the approved
+// t=18 pose (silk18, used for secondary bounces) or omitted (silk is then added per frame).
+MSParts materialStudioParts(constant uchar* aresData,float3 p,float3 r,float rough,bool silk18) {
+    float room=(.020f+.340f*smoothstep(-.25f,.85f,r.z))*(.50f+.50f*smoothstep(-.8f,.6f,r.y));
+    float3 c=float3(room,room*.98f,room*.94f);
+    if(silk18 && r.z<-.025f) {
+        float travel=(-.22f-p.z)/r.z;
+        float2 fabricPoint=p.xy+r.xy*travel;
+        float footprint=max(.001f,rough*rough*travel*1.35f);
+        c+=silkFabric(aresData,fabricPoint,18.0f,footprint);
     }
-    if(samples>1 && abs(p.x)<.17f && p.y>.27f && p.y<.58f) samples=max(samples,4);
-    // Integrate thin fin cuts over the pixel rather than widening their
-    // geometric normals. This keeps sharp silver edges continuous.
-    if(abs(p.x)>.085f && abs(p.x)<.55f && p.y<.73f) {
-        for(int i=0;i<6;i++) {
-            if(p.y<limits[i].x-pixel || p.y>limits[i].y+pixel) continue;
-            Profile outline=bladeProfile(i,p.y);
-            float edge=abs(bladeMask(float3(abs(p.x),p.y,0),i,outline,true));
-            if(edge<pixel*1.4f) samples=max(samples,4);
-        }
-    }
-    // Eight well-distributed samples integrate thin cuts with substantially
-    // fewer full scene evaluations than a 4x4 or 6x6 Cartesian grid.
-    int taps=samples==1 ? 1 : (samples==2 ? 2 : (samples==3 ? 4 : 8));
-    float4 mist=aresMist(p,time);
-    float4 accumulated=0;
-    ReflectionCache cache={-1,0,float3(0),float3(0),-1,float3(0),float3(0),1};
-    if(res.y<600.0f) {
-    #pragma clang loop unroll(disable)
-    for(int sy=0;sy<samples;sy++) {
-        #pragma clang loop unroll(disable)
-        for(int sx=0;sx<samples;sx++) {
-            float2 offset=((float2(sx,sy)+.5f)/float(samples)-.5f)*pixel;
-            accumulated+=sceneSample(aresData,p+offset,time,pixel,pixel/float(samples),mist,cache);
-        }
-    }
-    accumulated/=float(samples*samples);
-    } else {
-    for(int k=0;k<taps;k++) {
-        float2 offset=float2(0);
-        if(taps==2) offset=k==0 ? float2(-.25f,-.25f) : float2(.25f,.25f);
-        else if(taps==4) offset=k==0 ? float2(-.375f,-.125f) : (k==1 ? float2(.125f,-.375f) : (k==2 ? float2(.375f,.125f) : float2(-.125f,.375f)));
-        else if(taps==8) offset=float2((float(k)+.5f)/8.0f-.5f,(float((k*5)&7)+.5f)/8.0f-.5f);
-        accumulated+=sceneSample(aresData,p+offset*pixel,time,pixel,pixel/sqrt(float(taps)),mist,cache);
-    }
-    accumulated/=float(taps);
-    }
-    float3 color=accumulated.xyz+energyBloom(p,time,accumulated.w);
-    color=filmic(color*.83f);
-    // Sub-code-value dither keeps low red silk gradients smooth in SDR.
-    float dither=(hash31(float3(in.position.xy,0))-.5f)/1800.0f;
-    color=max(color+dither*sqrt(max(color,float3(.0001f))),0.0f);
-    return float4(color,1);
+    float flag=lightCard(p,r,float3(.05f,.7f,3.0f),float2(.30f,2.5f),rough*.8f);
+    c*=1-.55f*flag;
+    c+=float3(.80f,.81f,.82f)*lightCard(p,r,float3(-2.2f,.6f,3.0f),float2(.70f,2.1f),rough*.8f);
+    c+=float3(.80f,.81f,.82f)*lightCard(p,r,float3(2.2f,.6f,3.0f),float2(.70f,2.1f),rough*.8f);
+    c+=float3(1.25f,1.27f,1.29f)*lightCard(p,r,float3(0.0f,1.4f,3.0f),float2(.24f,1.50f),rough*.60f);
+    c+=float3(.90f,.91f,.92f)*lightCard(p,r,float3(1.10f,.72f,3.0f),float2(.42f,.17f),rough);
+    c+=float3(1.0f,1.02f,1.04f)*lightCard(p,r,float3(-1.8f,1.5f,-2.0f),float2(.35f,2.0f),rough);
+    c+=float3(.80f,.82f,.84f)*lightCard(p,r,float3(1.8f,1.5f,-2.0f),float2(.35f,2.0f),rough);
+    c+=float3(.65f,.66f,.67f)*lightCard(p,r,float3(0,1.0f,-3.0f),float2(2.0f,.65f),rough);
+    c+=float3(5.0f,4.90f,4.72f)*lightCard(p,r,float3(.37f,.78f,.35f),float2(.060f,.075f),rough*.65f,float3(.27f,.62f,0));
+    c+=float3(5.0f,4.90f,4.72f)*lightCard(p,r,float3(-.37f,.78f,.35f),float2(.060f,.075f),rough*.65f,float3(-.27f,.62f,0));
+    c+=float3(.55f,.50f,.43f)*lightCard(p,r,float3(4.0f,.2f,.90f),float2(.55f,2.6f),rough);
+    c+=float3(.25f,.2273f,.1955f)*lightCard(p,r,float3(-4.0f,.2f,.90f),float2(.55f,2.6f),rough);
+    c+=float3(1.40f,1.42f,1.44f)*lightCard(p,r,float3(1.7f,4.0f,.15f),float2(.50f,1.35f),rough*.6f);
+    c+=float3(1.40f,1.42f,1.44f)*lightCard(p,r,float3(-1.7f,4.0f,.15f),float2(.50f,1.35f),rough*.6f);
+    c+=float3(1.10f,1.035f,.94f)*lightCard(p,r,float3(3.2f,-4.8f,2.8f),float2(.90f,1.65f),rough);
+    c+=float3(1.10f,1.035f,.94f)*lightCard(p,r,float3(-3.2f,-4.8f,2.8f),float2(.90f,1.65f),rough);
+    c+=float3(.65f,.63f,.60f)*lightCard(p,r,float3(3.5f,-3.0f,-3.0f),float2(1.10f,2.30f),rough*.65f);
+    c+=float3(.65f,.63f,.60f)*lightCard(p,r,float3(-3.5f,-3.0f,-3.0f),float2(1.10f,2.30f),rough*.65f);
+    c+=float3(.35f,.343f,.331f)*lightCard(p,r,float3(.42f,.02f,-.32f),float2(.20f,.10f),rough*.65f,float3(.42f,.275f,0));
+    c+=float3(.35f,.343f,.331f)*lightCard(p,r,float3(-.42f,.02f,-.32f),float2(.20f,.10f),rough*.65f,float3(-.42f,.275f,0));
+    float hiltFlag=lightCard(p,r,float3(-.70f,.69f,.65f),float2(.30f,.135f),rough*.35f,float3(0,.69f,.018f));
+    c*=1-.85f*hiltFlag;
+    float3 b=0;
+    float hiltEmission=pow(clamp(dot(r,normalize(float3(-.30f,0,-.058f))),0.0f,1.0f),4.0f);
+    b+=float3(1.8f,.027f,.0054f)*lightCard(p,r,float3(-.30f,.69f,-.04f),float2(.025f,.13f),rough*.65f,float3(0,.69f,.018f))*hiltEmission;
+    b+=float3(1.4f,.25f,.04f)*lightCard(p,r,float3(4.0f,-1.6f,.30f),float2(.60f,.45f),rough);
+    b+=float3(1.4f,.25f,.04f)*lightCard(p,r,float3(-4.0f,-1.6f,.30f),float2(.60f,.45f),rough);
+    float redLouver=1-smoothstep(-.32f,-.02f,p.y);
+    redLouver*=.12f+.88f*(1-smoothstep(-.86f,-.44f,p.y));
+    b+=float3(2.275f,.234f,.0676f)*redLouver*lightCard(p,r,float3(3.0f,-1.10f,.10f),float2(.85f,.65f),rough*.55f,float3(0,-.70f,.075f));
+    b+=float3(1.95f,.1872f,.0468f)*redLouver*lightCard(p,r,float3(-3.0f,-1.10f,.10f),float2(.85f,.65f),rough*.55f,float3(0,-.70f,.075f));
+    float beamAngle=abs(p.y+.25f)/max(3.7f-abs(p.x),.1f);
+    float grid=1-smoothstep(.025f,.060f,beamAngle);
+    b+=float3(.80f,.067f,.011f)*grid*lightCard(p,r,float3(3.7f,-.25f,1.0f),float2(.85f,.15f),rough*.45f);
+    b+=float3(.80f,.067f,.011f)*grid*lightCard(p,r,float3(-3.7f,-.25f,1.0f),float2(.85f,.15f),rough*.45f);
+    c+=float3(.75f,.72f,.68f)*lightCard(p,r,float3(0,-1.30f,3.0f),float2(.055f,.50f),rough*.6f,float3(0,-.77f,.075f));
+    return {c,b};
 }
 
-// Used only with MetalFX while animating; fragment_main retains native detail.
-// Keep eight samples on narrow sword cuts, four on the guard and fin edges,
-// and fewer on broad faces. Geometry and every lighting effect stay live.
-fragment float4 fragment_ares_animation(constant uchar* aresData [[buffer(2)]],VertexOut in [[stage_in]],constant float &time [[buffer(0)]]) {
-    float2 res=round(in.position.xy/in.uv);
+// The time-dependent part of materialStudio for a reflection that leaves the sculpture:
+// the silk seen in a rear-facing reflection, and the sweeping studio card.
+float3 studioSilk(constant uchar* aresData,float3 p,float3 r,float rough,float time) {
+    if(r.z>=-.025f) return 0;
+    float travel=(-.22f-p.z)/r.z;
+    float2 fabricPoint=p.xy+r.xy*travel;
+    float footprint=max(.001f,rough*rough*travel*1.35f);
+    float flag=lightCard(p,r,float3(.05f,.7f,3.0f),float2(.30f,2.5f),rough*.8f);
+    float hiltFlag=lightCard(p,r,float3(-.70f,.69f,.65f),float2(.30f,.135f),rough*.35f,float3(0,.69f,.018f));
+    return silkFabric(aresData,fabricPoint,time,footprint)*(1-.55f*flag)*(1-.85f*hiltFlag);
+}
+float studioSweep(float3 p,float3 r,float rough,float sweep) {
+    return lightCard(p,r,float3(3.0f*sweep,.35f,1.5f),float2(.08f,.70f),rough);
+}
+
+// finReflection, returning static parts; miss=1 when the studio is seen directly (its moving
+// terms are then added per frame). A secondary hit keeps its silk at the t=18 pose.
+MSParts fallbackFinReflectionParts(constant uchar* aresData,float3 origin,float3 direction,float rough,float pixel,thread float &miss) {
+    float t=.003f,previousT=0.0f;
+    for(int i=0;i<192;i++) {
+        float3 q=origin+direction*t;
+        Surface s=scene(q);
+        if(s.d<.000001f) {
+            if(s.d<0 && t>previousT) {
+                float lower=previousT,upper=t;
+                for(int refinement=0;refinement<16;refinement++) {
+                    float middle=(lower+upper)*.5f;
+                    if(scene(origin+direction*middle).d>0) lower=middle;else upper=middle;
+                }
+                t=(lower+upper)*.5f;q=origin+direction*t;s=scene(q);
+            }
+            float3 n=normalAt(q,.00015f,s.id);
+            if(dot(n,direction)>0) n=-n;
+            float finish=sculptFinishValue(aresData,q.xy,max(pixel,.002f));
+            float f0=clamp(.32f+.42f*finish,.32f,.74f);
+            float nv=max(dot(n,-direction),0.0f);
+            float fresnel=f0+(max(1-rough,f0)-f0)*pow(1-nv,5.0f);
+            MSParts m=materialStudioParts(aresData,q,reflect(direction,n),max(rough,.30f),true);
+            return {m.a*fresnel,m.b*fresnel};
+        }
+        previousT=t;
+        t+=max(s.d,.000001f);
+        if(t>.65f || q.z>.18f || q.z<-.14f) break;
+    }
+    miss=1.0f;
+    return materialStudioParts(aresData,origin,direction,rough,false);
+}
+MSParts finReflectionParts(constant uchar* aresData,float3 origin,float3 direction,float rough,float pixel,thread float &miss) {
+    float nearest=.65f;int id=0;uint kind=0;
+    bool hit=traceReflectionMesh(aresData,origin,direction,nearest,id,kind);
+    if(hit && !refineReflectionHit(origin,direction,id,kind,nearest)) return fallbackFinReflectionParts(aresData,origin,direction,rough,pixel,miss);
+    float3 inverse=1.0f/select(direction,float3(1e-20f),abs(direction)<1e-20f);
+    float enter,leave;
+    if(reflectionBox(origin,inverse,float3(-.16999f,-.90001f,-.14f),float3(.16999f,.960f,.18f),.003f,nearest,enter,leave)) {
+        float t=enter+.000001f;
+        for(int i=0;i<80;i++) {
+            if(t>leave || t>=nearest) break;
+            float3 q=origin+direction*t;Surface s=reflectionCenter(q);
+            if(s.d<.000025f) {nearest=t;id=s.id;hit=true;break;}
+            t+=max(s.d,.00005f);
+        }
+    }
+    if(!hit) { miss=1.0f; return materialStudioParts(aresData,origin,direction,rough,false); }
+    float3 q=origin+direction*nearest;
+    float3 n=normalAt(q,.00015f,id);
+    if(dot(n,direction)>0) n=-n;
+    float finish=sculptFinishValue(aresData,q.xy,max(pixel,.002f));
+    float f0=clamp(.32f+.42f*finish,.32f,.74f);
+    float nv=max(dot(n,-direction),0.0f);
+    float fresnel=f0+(max(1-rough,f0)-f0)*pow(1-nv,5.0f);
+    MSParts m=materialStudioParts(aresData,q,reflect(direction,n),max(rough,.30f),true);
+    return {m.a*fresnel,m.b*fresnel};
+}
+
+struct ReflectionCacheS {
+    int id; float roughness; float3 direction; MSParts correction; float missWeight;
+    int occlusionID;float3 occlusionPoint;float3 occlusionNormal;float occlusion;
+};
+struct SteelParts { float3 color; float3 breath; float reflectWeight; float3 r; float rough; };
+
+EnergySource energySourceS(float y,int channel,float pulse) {
+    constexpr float time=18.0f;
+    // Every emitter has compact longitudinal support. Outside that support
+    // its heat is exactly zero, so no profile, noise or surface work is needed.
+    bool inactive=false;
+    if(channel==0) inactive=y<=-.755f || y>=.435f;
+    else if(channel==1) inactive=y<=limits[0].x || y>=min(limits[0].y,.575f);
+    else if(channel==2) inactive=y<=limits[3].x || y>=limits[3].y;
+    else if(channel==3) inactive=y<=limits[2].x || y>=limits[2].y;
+    else if(channel==4) inactive=y<=.424f || y>=.518f;
+    else if(channel==5) inactive=y<=.382f || y>=.440f;
+    else if(channel==6) inactive=y<=.510f || y>=.548f;
+    else if(channel==7) inactive=y<=.814f || y>=.896f;
+    else if(channel==8) inactive=y<=-.5494f || y>=-.2965f;
+    if(inactive) return {0,0,.001f,0,0};
+        constexpr float flow=.80f;
+    if(channel==0) {
+        float fuller=fullerFade(y);
+        float gate=fuller*(1-smoothstep(.405f,.435f,y));
+        float heat=(.035f+1.45f*exp(-sq((y-.055f)/.15f))+.36f*exp(-sq((y-.37f)/.038f))
+            +.90f*exp(-sq((y+.27f)/.095f))+.14f*exp(-sq((y+.73f)/.22f)))*gate;
+        float x=.00028f*fuller*sin(y*26+time*.10f);
+        float width=fuller*min(swordWidth(y)*.10f,.0011f+.0027f*heat*(.6f+.4f*flow));
+        float floor=swordFront(float3(x,y,0));
+        float center=mix(floor+.009f,.090f,smoothstep(.30f,.40f,y));
+        return {x,center,width,heat*flow*pulse,0};
+    }
+    if(channel==5) {
+        float gate=smoothstep(.382f,.392f,y)*(1-smoothstep(.427f,.440f,y));
+        if(gate<=0.0f) return {0,0,.001f,0,0};
+        float x=.016f*smoothstep(.386f,.435f,y);
+        float flare=exp(-sq((y-.405f)/.014f));
+        float2 faces=guardFaces(float3(x,y,0));
+        float floor=min(faces.x,faces.y);
+        return {x,floor+.0045f,.0011f+.0013f*flare,(.10f+1.35f*flare)*gate*flow*pulse,.30f};
+    }
+    if(channel==6) {
+        float gate=smoothstep(.510f,.520f,y)*(1-smoothstep(.538f,.548f,y));
+        return {max(.0005f,(.543f-y)*.65f),.115f,.0008f,.25f*gate*pulse,-.65f};
+    }
+    if(channel==4) {
+        Profile ring=profile8(y);
+        float gate=smoothstep(.424f,.434f,y)*(1-smoothstep(.506f,.518f,y));
+        return {max(.001f,ring.w-.0015f),.080f,.0010f,(.018f+.18f*exp(-sq((y-.468f)/.018f)))*gate*flow*pulse,ring.dw};
+    }
+    if(channel==7) {
+        Profile opening=profile21(y);
+        float gate=smoothstep(.814f,.826f,y)*(1-smoothstep(.887f,.896f,y));
+        float heat=.012f+.44f*exp(-sq((y-.842f)/.016f));
+        float flare=smoothstep(.818f,.846f,y)*(1-smoothstep(.850f,.861f,y));
+        return {max(opening.w-.0007f,.0003f),.026f,.0007f+.0038f*flare,heat*gate*pulse,opening.dw};
+    }
+    if(channel==8) {
+        Profile b=profile15(y);
+        float gate=smoothstep(-.5494f,-.490f,y)*(1-smoothstep(-.32f,-.2965f,y));
+        float heat=(.012f+.18f*exp(-sq((y+.42f)/.13f)))*gate*pulse;
+        return {b.x+b.w-.0006f,-.017f+.025f*sin(y*6+5),.0008f+.001f*heat,heat,b.dx+b.dw};
+    }
+    int bladeID=channel==1 ? 0 : (channel==2 ? 3 : 2);
+    Profile b=bladeProfile(bladeID,y);
+    float side=bladeID==2 ? 1.0f : -1.0f;
+    float gate=smoothstep(limits[bladeID].x,limits[bladeID].x+.10f,y)*(1-smoothstep(limits[bladeID].y-.08f,limits[bladeID].y,y));
+    float heat=bladeID==2 ? (.012f+.55f*exp(-sq((y+.36f)/.14f)))
+        : (bladeID==3 ? .55f*exp(-sq((y-.02f)/.14f))
+        : (.035f+.90f*exp(-sq((y-.28f)/.060f))+.10f*exp(-sq((y-.39f)/.045f))+(.08f*exp(-sq((y+.20f)/.16f))+1.52f*exp(-sq((y+.20f)/.075f)))));
+    if(bladeID==0) gate*=1-smoothstep(.42f,.575f,y);
+    float radius=.0011f+.0032f*heat*(.6f+.4f*flow);
+    float x=b.x+side*(b.w-.001f)+.0004f*sin(y*58+time*.10f+float(channel));
+    float z=depths[bladeID]+.023f+.025f*sin(y*6+float(bladeID));
+    float slope=b.dx+side*b.dw;
+    if(bladeID==0) {
+        Profile channel=profile13(y),frame=profile7(y);
+        x=channel.x+.00035f*sin(y*58+time*.10f);
+        slope=channel.dx;
+        float thicknessWidth=mix(frame.w,b.w,smoothstep(.24f,.40f,y));
+        float h=.030f*tanh(thicknessWidth*18.0f);
+        float base=depths[0]+.025f*sin(y*6)*(1-smoothstep(.15f,.30f,y));
+        float lateral=x-profile14(y).x;
+        float crestRadius=mix(.0005f,min(.0016f,b.w*.60f),smoothstep(.49f,.61f,y));
+        float tipFacet=min(.0011f,b.w*.30f)*smoothstep(.48f,.60f,y);
+        float roundLateral=max(abs(lateral)-tipFacet,0.0f);
+        float facetRoll=.10f*smoothstep(.06f,.18f,y)*(1-smoothstep(.30f,.40f,y));
+        float sculpted=base+h*.96f-(.49f-facetRoll)*sqrt(sq(roundLateral)+sq(crestRadius))-(.13f-facetRoll)*lateral;
+        float hollow=.03f+.30f*smoothstep(.24f,.40f,y)*(1-smoothstep(.59f,.69f,y));
+        sculpted-=mix(hollow,.08f,smoothstep(-.002f,.002f,lateral))*sq(lateral)/max(frame.w,.002f);
+        z=sculpted-.0045f;
+    }
+    if(bladeID==2) {
+        Profile gap=profile16(y);
+        x=gap.x;slope=gap.dx;
+        z=depths[2]-.017f+.025f*sin(y*6+2.0f);
+        heat*=.70f;radius*=1.125f;
+    }
+    return {x,z,radius,heat*gate*flow*pulse,slope};
+}
+
+
+SteelParts steelParts(constant uchar* aresData,float3 p,float3 n,int id,float pixel,thread ReflectionCacheS &cache) {
+    float3 v=float3(0,0,1),geometric=n;
+    float bladeFinish=(id==1 || id==3) ? 1-smoothstep(.24f,.38f,p.y) : 0.0f;
+    float guardFinish=id==3 ? 1-smoothstep(.545f,.560f,p.y) : 0.0f;
+    float satin=(id>=10 || id==2 || id==4) ? 1.0f : max(bladeFinish,guardFinish);
+    float2 flow=p.xy;
+    float edgeDistance=1, ridge=0, u=0;
+    float2 direction=float2(0,1);
+    if(id==2) {
+        float t=clamp((p.y-.561f)/.251f,0.0f,1.0f);
+        float axis=-.0035f*(1-t);
+        float radius=.0238f-.0010f*t+.0005f*sin(PI*t);
+        float2 section=float2(p.x-axis,p.z-.018f);
+        float angle=atan2(section.y,section.x);
+        // Unwrap the steel around the carved helix. The tangent and fine
+        // grinding direction turn with the actual cuts on the rigid grip.
+        flow=float2(radius*(angle+p.y*34.0f),p.y);
+        direction=normalize(float2(102.0f*max(section.y,.006f),3.0f));
+    }
+    if(id>=10) {
+        int bi=id-10;
+        Profile outline=bladeProfile(bi,p.y),frame=bi==0 ? profile7(p.y) : outline;
+        flow=float2((abs(p.x)-frame.x)/sqrt(1+frame.dx*frame.dx),p.y);
+        direction=normalize(float2(frame.dx*sign(p.x),1));
+        edgeDistance=max(-bladeMask(float3(abs(p.x),p.y,p.z),bi,outline,bi==0),0.0f);
+        if(bi==2 || bi==4) {
+            float edgeSlope=abs(p.x)<outline.x ? outline.dx-outline.dw : outline.dx+outline.dw;
+            edgeDistance*=rsqrt(1+edgeSlope*edgeSlope);
+        }
+        u=(abs(p.x)-frame.x)/frame.w;
+        ridge=bi==0 ? exp(-sq((abs(p.x)-profile14(p.y).x)/.0017f)) : exp(-sq((u-(bi==1 ? .80f : -.04f))/.045f));
+        if(bi==4) ridge=exp(-sq((abs(p.x)-profile17(p.y).x)/.0012f));
+    } else if(id==1) {
+        u=abs(p.x)/max(swordWidth(p.y),.0001f);
+        edgeDistance=swordWidth(p.y)-abs(p.x);
+        ridge=exp(-sq((u-swordCrest(p.y))/.045f));
+    }
+    float polish=clamp(1-smoothstep(.0005f,.0030f,edgeDistance)+ridge*(id==10 ? mix(.22f,.85f,smoothstep(.54f,.62f,p.y)) : .70f),0.0f,1.0f);
+    if(id==12 || id==14) polish=clamp(1-smoothstep(.0004f,.0017f,edgeDistance)+ridge*(id==14 ? 1.0f : .70f),0.0f,1.0f);
+    if(id==10) {
+        Profile crown=profile0(p.y);
+        float innerDistance=(abs(p.x)-crown.x+crown.w)*rsqrt(1+sq(crown.dx-crown.dw));
+        float heatedLip=(1-smoothstep(.0010f,.0045f,innerDistance))*smoothstep(.20f,.35f,p.y)*(1-smoothstep(.57f,.67f,p.y));
+        // The narrow lip beside the energy channel is heat-oxidized satin;
+        // the chased wall and central ground crest expose cleaner steel.
+        polish*=1-.68f*heatedLip;
+        polish=max(polish,crownCutPolish(float2(abs(p.x),p.y)));
+        // The exterior crown rim keeps its dark forged skin; only the upper
+        // point and the chased crests expose highly polished steel.
+        float outerDistance=(crown.x+crown.w-abs(p.x))*rsqrt(1+sq(crown.dx+crown.dw));
+        float darkRim=(1-smoothstep(.0010f,.0050f,outerDistance))*smoothstep(.22f,.28f,p.y)*(1-smoothstep(.46f,.67f,p.y));
+        polish*=1-.80f*darkRim;
+    }
+    if(id==3 && p.y<.557f) {
+        edgeDistance=max(0.0f,-max(guardMask(float2(abs(p.x),p.y)),-keyhole(p)));
+        polish=1-smoothstep(.0005f,.0030f,edgeDistance);
+    } else if(id==3) polish=.45f;
+    if(id==4) {
+        Profile outer=profile20(p.y),inner=profile21(p.y);
+        float outside=(outer.w-abs(p.x))*rsqrt(1+outer.dw*outer.dw);
+        float hole=(abs(p.x)-inner.w)*rsqrt(1+inner.dw*inner.dw);
+        hole=max(hole,max((400.0f/470.5f)-p.y,p.y-(421.5f/470.5f)));
+        edgeDistance=max(min(outside,hole),0.0f);
+        polish=1-smoothstep(.0003f,.0016f,edgeDistance);
+    }
+    if(bladeFinish>0.0f) {
+        float bladeW=max(swordWidth(p.y),.0001f);
+        float bladeU=abs(p.x)/bladeW;
+        float bladeCut=clamp(1-smoothstep(.0005f,.0030f,bladeW-abs(p.x))
+            +swordGroundPolish(p),0.0f,1.0f);
+        polish=mix(polish,bladeCut,bladeFinish);
+    }
+    float guardFine=guardFinish*smoothstep(.34f,.39f,p.y);
+    if(guardFine>0.0f) {
+        float blend=guardFine*(1-smoothstep(.480f,.515f,p.y));
+        float yp=470.5f-p.y*470.5f;
+        float falloff=exp(-sq((yp-270)/20.0f));
+        Profile crease=profile22(p.y);
+        float ridgeX=mix(.014f+.018f*falloff,crease.x,.25f);
+        float ridgeSlope=mix(.042345f*(yp-270)*falloff,crease.dx,.25f);
+        flow.x=mix(flow.x,(abs(p.x)-ridgeX)*rsqrt(1+ridgeSlope*ridgeSlope),blend);
+        direction=normalize(mix(direction,float2(ridgeSlope*sign(p.x),1),blend));
+    }
+    float3 along=normalize(float3(direction,0)-n*dot(n,float3(direction,0)));
+    float3 across=normalize(cross(along,n));
+    float3 macro=reliefNoise(flow*float2(54,82));
+    float3 warp=reliefNoise(flow*float2(97,73));
+    float3 meso=reliefNoise(flow*float2(410,280)+warp.yz*.6f);
+    float3 striae=reliefNoise(flow*float2(720,58)+macro.yz*.2f);
+    float mesoFilter=exp(-sq(pixel*300));
+    float fineFilter=exp(-sq(pixel*400));
+    float3 mapped=steelMap(aresData,flow*float2(5.3f,2.2f)+float2(float(id==3 ? 1 : id)*.291f,sign(p.x)*.127f),pixel*5.3f,satin);
+    float2 slope=macro.yz*.002f+meso.yz*.006f*mesoFilter;
+    slope+=float2(striae.y*.014f,striae.z*.0010f)*fineFilter*(id>=10 ? .20f : 1.0f);
+    slope+=mapped.yz*(id>=10 ? .08f : .15f)*(1-.75f*polish);
+    float3 toolMarks=reliefNoise(flow*float2(245,37)+warp.yz*.12f);
+    slope+=toolMarks.yz*float2(.008f,.003f)*(1-polish)*(id>=10 ? .20f : 1.0f);
+    if(satin>0.0f) {
+        float3 grinding=reliefNoise(flow*(id>=10 ? float2(1550.0f,900.0f) : float2(950.0f,110.0f))+warp.yz*.35f);
+        float grindFilter=exp(-sq(pixel*650.0f));
+        slope+=grinding.yz*(id>=10 ? float2(.030f,.020f) : float2(.040f,.006f))*grindFilter*(1-polish)*satin*(id>=10 ? 1.0f : .35f);
+    }
+    // The upper crown is finely ground satin. Keep its long grain visible
+    // without turning the narrow tip into an irregular hammered surface.
+    if(id==10) slope*=mix(1.0f,.38f,smoothstep(.22f,.35f,p.y));
+    slope*=1-polish;
+    if(id==2) slope*=.45f;
+    float3 hiltGrain=reliefNoise(flow*float2(2100.0f,750.0f)+warp.yz*.15f);
+    float hiltGrainFilter=exp(-sq(pixel*850.0f));
+    if(id==2 || id==4 || guardFine>0.0f) slope+=hiltGrain.yz*float2(.035f,.012f)*hiltGrainFilter*(1-polish)*(id==2 ? .60f : (id==4 ? 1.0f : guardFine));
+    n=normalize(n-across*slope.x-along*slope.y);
+    along=normalize(along-n*dot(along,n));
+    float rough=clamp(.28f+(.47f-mapped.x)*.70f+(meso.x-.5f)*mix(.080f,.025f,satin)+(striae.x-.5f)*mix(.10f,.035f,satin)*fineFilter,.19f,.43f);
+    rough=mix(rough,.075f,polish);
+    rough=max(rough,.080f*sqrt(min(pixel*800.0f,1.0f)));
+    if(id>=10 || guardFinish>.0f) rough=mix(rough,mix(max(rough,.33f),rough,polish),id>=10 ? 1.0f : guardFinish);
+    float finish=sculptFinishValue(aresData,p.xy,pixel);
+    rough=mix(rough,clamp(.42f-.34f*finish,.12f,.42f),.60f*(1-polish));
+    // Broad sword faces retain a satin lobe. The separate ground cuts keep
+    // their narrow specular response and the fine grinding detail remains.
+    rough=mix(rough,max(rough,.35f),bladeFinish*(1-polish));
+    float3 f0=mix(float3(.56f,.57f,.59f)*(.76f+.30f*mapped.x),float3(clamp(.012f+1.55f*pow(finish,1.3f),.025f,.90f)),.95f);
+    if(id>=10) {
+        f0*=mix(.68f,1.0f,polish);
+        f0*=mix(float3(.975f,.990f,1.0f),float3(1.0f),polish);
+    }
+    // The blade's satin gunmetal retains a dark oxide finish; polished cuts
+    // expose cleaner steel and keep their bright, narrow reflections.
+    f0*=mix(1.0f,mix(.82f,1.0f,polish),bladeFinish);
+    f0=max(f0,float3(.64f,.65f,.67f)*sq(polish)*bladeFinish);
+    // Freshly ground crown cuts expose clean steel. A dark source-map texel
+    // must not suppress the reflection of a newly modeled bevel or groove wall.
+    if(id==10) f0=max(f0,float3(.72f,.73f,.74f)*sq(polish)*smoothstep(.20f,.30f,p.y));
+    if(id==14) f0=max(f0,float3(.65f,.66f,.67f)*sq(min(polish,ridge)));
+    float oxide=.12f+mix(.24f,.06f,satin)*macro.x;
+    f0*=mix(1-oxide,1.0f,polish);
+    if(id==2) {
+        rough=.32f+(.5f-mapped.x)*.08f;
+        rough+=(hiltGrain.x-.5f)*.12f*hiltGrainFilter;
+        f0*=.52f*(1+(hiltGrain.x-.5f)*.20f*hiltGrainFilter);
+    }
+    if(id==4) {
+        rough=mix(max(rough,.32f),rough,polish);
+        f0=max(f0,float3(.65f,.66f,.67f)*sq(polish));
+    }
+    if(guardFine>0.0f) {
+        float grain=(hiltGrain.x-.5f)*hiltGrainFilter*guardFine*(1-polish);
+        rough+=.10f*grain;
+        f0*=1+.40f*grain;
+    }
+    float recessFinish=0.0f;
+    if(id==3) {
+        float yp=470.5f-p.y*470.5f;
+        float slotFinish=smoothstep(268.0f,272.0f,yp)*(1-smoothstep(285.0f,296.0f,yp));
+        slotFinish*=1-smoothstep(.003f,.012f,max(keyhole(p)/.8f,0.0f));
+        float upperFinish=smoothstep(.485f,.500f,p.y)*(1-smoothstep(.516f,.528f,p.y));
+        upperFinish*=1-smoothstep(.002f,.010f,max(keyhole(p)/.8f,0.0f));
+        recessFinish=clamp(slotFinish+upperFinish,0.0f,1.0f);
+        rough=mix(rough,.52f,recessFinish);
+        f0=mix(f0,float3(.045f,.040f,.036f),recessFinish*.85f);
+    }
+    float3 deltaToCache=p-cache.occlusionPoint;
+    bool sharedOcclusion=cache.occlusionID==id && dot(geometric,cache.occlusionNormal)>.9995f && dot(deltaToCache,deltaToCache)<pixel*pixel*1.1f;
+    float occ=sharedOcclusion ? cache.occlusion : ambientOcclusion(p,geometric);
+    if(!sharedOcclusion) { cache.occlusionID=id;cache.occlusionPoint=p;cache.occlusionNormal=geometric;cache.occlusion=occ; }
+    float3 r=reflect(-v,n);
+    float broadFace=(id>=10 ? 1.0f : guardFinish)*(1-polish);
+    float3 grazing=mix(float3(1),max(float3(1-rough),f0),max(recessFinish,broadFace));
+    float3 fresnel=f0+(grazing-f0)*pow(1-max(dot(n,v),0.0f),5.0f);
+    float cavity=id==3 ? smoothstep(.310f,.400f,p.y) : 0.0f;
+    float specularVisibility=cavity>0 ? mix(1.0f,visibility(p+geometric*.0015f,r),cavity) : 1.0f;
+    MSParts reflected=materialStudioParts(aresData,p,r,rough,false);
+    float missWeight=1.0f;
+    if(id>=10) {
+        bool cacheable=rough>.20f;
+        if(cacheable && cache.id==id && abs(rough-cache.roughness)<.025f && dot(r,cache.direction)>.998f) {
+            reflected.a=max(reflected.a+cache.correction.a,float3(0));
+            reflected.b=reflected.b+cache.correction.b;
+            missWeight=cache.missWeight;
+        } else {
+            MSParts environment=reflected;
+            float3 origin=p+geometric*.0020f;
+            float3 tangent=normalize(cross(r,float3(0,1,0)));
+            float3 bitangent=cross(r,tangent);
+            float spread=rough*rough*1.4f;
+            float blurWeight=smoothstep(.16f,.27f,rough);
+            float miss=0.0f,w=1-blurWeight*2.0f/3.0f;
+            MSParts f=finReflectionParts(aresData,origin,r,rough,pixel,miss);
+            reflected.a=f.a*w;reflected.b=f.b*w;missWeight=miss*w;
+            if(blurWeight>0) {
+                #pragma clang loop unroll(disable)
+                for(int k=0;k<4;k++) {
+                    float3 dir=normalize(k<2 ? r+(k==0 ? tangent : -tangent)*spread : r+(k==2 ? bitangent : -bitangent)*spread);
+                    miss=0.0f;
+                    f=finReflectionParts(aresData,origin,dir,rough,pixel,miss);
+                    reflected.a+=f.a*(blurWeight/6.0f);reflected.b+=f.b*(blurWeight/6.0f);missWeight+=miss*(blurWeight/6.0f);
+                }
+            }
+            if(cacheable) { cache.id=id;cache.roughness=rough;cache.direction=r;
+                cache.correction.a=reflected.a-environment.a;cache.correction.b=reflected.b-environment.b;cache.missWeight=missWeight; }
+        }
+    }
+    float3 reflectWeight=fresnel*mix(.06f,1.0f,specularVisibility)*mix(.45f,1.0f,occ);
+    float3 color=reflected.a*reflectWeight;
+    float3 breath=reflected.b*reflectWeight;
+    float3 lit76=0,lit100=0;
+    float3 key=normalize(float3(1.45f,1.7f,2.4f)-p);
+    float shadow=visibility(p+geometric*.0015f,key);
+    // Studio illumination is integrated over finite cards, avoiding a point-light
+    // specular hotspot on the broad satin plates.
+    color+=float3(.008f,.0085f,.009f)*max(dot(n,key),0.0f)*occ*shadow;
+    #pragma clang loop unroll(disable)
+    for(int channel=0;channel<9;channel++) {
+        #pragma clang loop unroll(disable)
+        for(int j=0;j<3;j++) {
+            float lightY=p.y+(float(j)-1.0f)*.022f;
+            for(int pass=0;pass<2;pass++) {
+            EnergySource source=energySourceS(lightY,channel,pass==0 ? .76f : 1.0f);
+            if(source.heat<.001f) continue;
+            float3 origin=float3(channel==0 ? source.x : sign(p.x)*source.x+(channel==4 ? keyholeCenter(lightY) : 0.0f),lightY,source.z);
+            // Quadrature through the emitting depth: the volume's front also
+            // illuminates the steel. Keep the same three spatial light samples.
+            float depthWeight=1.0f;
+            if(channel==0 || channel==1) {
+                float halfDepth=channel==0 ? .010f+source.radius*1.8f : source.radius*1.25f;
+                origin.z+=(j==1 ? .75f : -.30f)*halfDepth;
+                depthWeight=j==1 ? .70f : 1.15f;
+            }
+            float3 delta=origin-p;
+            float distance2=dot(delta,delta);
+            if(distance2>.050f || source.heat<.001f) continue;
+            float3 l=normalize(delta+float3(0,0,.00001f));
+            float irradiance=.00035f*source.heat*depthWeight/(distance2+.00015f)/3.0f;
+            if(channel>=4) irradiance*=.28f;
+            // The hottest fin cells emit warm light as well as crimson. Their
+            // reflected light shares the flare locations used by the volume.
+            float3 sourceColor=float3(.70f,.005f,.001f);
+            if(channel==0) {
+                float hotRegion=.12f+.88f*exp(-sq((lightY-.045f)/.16f))+.50f*exp(-sq((lightY+.27f)/.095f));
+                sourceColor+=float3(.18f,.112f,.045f)*sq(source.heat)*hotRegion;
+            } else if(channel==1) {
+                float hotRegion=max(1.30f*exp(-sq((lightY+.200f)/.014f)),.90f*exp(-sq((lightY-.269f)/.017f)));
+                sourceColor+=float3(.274f,.176f,.117f)*sq(source.heat)*hotRegion;
+            } else if(channel==3) {
+                sourceColor+=float3(.21f,.135f,.054f)*exp(-sq((lightY+.37f)/.085f));
+            }
+            float3 lit=materialBRDF(n,v,l,along,max(rough,.22f),f0)*sourceColor*irradiance+sourceColor*.064f*max(dot(n,l),0.0f)*irradiance;
+            if(pass==0) lit76+=lit; else lit100+=lit;
+            }
+        }
+    }
+    if(abs(p.x)>.022f && abs(p.x)<.125f && p.y>.455f && p.y<.515f) {
+        float3 delta=shoulderPocket(p.xy)-p;
+        float3 l=normalize(delta+float3(0,0,.00001f));
+        // shoulderHeat is .26*side*breathing: exactly linear in the breathing clock
+        float irradiance=.00010f*(.26f*(p.x<0 ? .65f : 1.0f))/(dot(delta,delta)+.00006f);
+        breath+=materialBRDF(n,v,l,along,max(rough,.22f),f0)*float3(.70f,.005f,.001f)*irradiance;
+        breath+=float3(.045f,.0004f,.0001f)*max(dot(n,l),0.0f)*irradiance;
+    }
+    // static color at the mean breathing (.88) plus the breathing slope
+    SteelParts result;
+    result.color=color+BREATH_MEAN*breath+.5f*(lit76+lit100);
+    result.breath=breath+(lit100-lit76)/.24f;
+    result.reflectWeight=(reflectWeight.x+reflectWeight.y+reflectWeight.z)*(1.0f/3.0f)*missWeight;
+    result.r=r;result.rough=rough;
+    return result;
+}
+
+
+
+float3 energyBloomStatic(float2 p,float backgroundAmount) {
+    if(abs(p.x)>.95f || abs(p.y)>1.15f) return float3(0);
+    float total=0;
+    #pragma clang loop unroll(disable)
+    for(int i=0;i<9;i++) {
+        float halo=0,aura=0;
+        for(int tap=-2;tap<=2;tap++) {
+            float dy=float(tap)*.024f;
+            EnergySource near=energySourceS(p.y+dy,i,1.0f);
+            if(near.heat<=0.0f) continue;
+            float deltaX=i==0 ? p.x-near.x : abs(p.x-(i==4 ? keyholeCenter(p.y+dy) : 0.0f))-near.x;
+            float distance=length(float2(deltaX,dy));
+            float weight=tap==0 ? .38f : (abs(tap)==1 ? .23f : .08f);
+            float tight=i==0 ? .35f*exp(-distance/.008f) : .45f*exp(-distance/.010f);
+            float soft=i==0 ? .09f*exp(-distance/.022f) : (i>=4 ? .12f*exp(-distance/.025f) : .14f*exp(-distance/.022f));
+            float atmosphere=i==0 ? .006f : (i>=4 ? .010f : .030f);
+            halo+=near.heat*weight*(tight+soft);
+            aura+=near.heat*weight*atmosphere*exp(-distance/.13f)*backgroundAmount;
+        }
+        total+=halo+aura;
+    }
+    return float3(1,.006f,.0015f)*total;
+}
+
+
+
+struct TapS { float cov; float z; float3 color; float3 breath; float fw; float3 r; float rough; bool fin; };
+
+TapS sceneSampleStatic(constant uchar* aresData,float2 p,float pixel,float sampleWidth,thread ReflectionCacheS &cache) {
+    TapS o={0.0f,-.30f,float3(0),float3(0),0.0f,float3(0,0,1),.30f,false};
+    float2 rayPoint=p;
+    float edgeCoverage=1.0f;
+    if(p.y<.24f && p.y>-.89798f && abs(p.x)<.09f) {
+        // Integrate the narrow blade silhouette within each AA subpixel. A
+        // binary hit count makes a polished taper alternate between bright
+        // dots; coverage of its local tangent stays continuous as it narrows.
+        Profile outline=profile12(p.y);
+        float edge=(abs(p.x)-outline.w)*rsqrt(1+outline.dw*outline.dw);
+        if(abs(edge)<sampleWidth*.55f) {
+            float projectedWidth=sampleWidth*sqrt(1+outline.dw*outline.dw);
+            float right=clamp(.5f+(outline.w-p.x)/projectedWidth,0.0f,1.0f);
+            float left=clamp(.5f+(outline.w+p.x)/projectedWidth,0.0f,1.0f);
+            edgeCoverage=max(right+left-1.0f,0.0f);
+            rayPoint.x=sign(p.x)*min(abs(p.x),max(outline.w-.000001f,0.0f));
+        }
+    }
+    // Subpixel positions are already sampled by the outer AA loop. Only the
+    // ray hit tolerance belongs here: tracing a wide margin around every edge
+    // otherwise spends the full march on rays that cannot intersect any solid.
+    if(edgeCoverage>0.0f && coversSculpture(rayPoint,max(.000016f,pixel*.016f))) {
+        float3 ray=float3(rayPoint,.32f);
+        Surface s={1,0};
+        bool hit=false;
+        if(abs(rayPoint.x)>.17f || (abs(rayPoint.x)>.085f && rayPoint.y<.26f)) {
+            // A vertical camera ray has an exact intersection with each closed
+            // fin's authored front surface. Retain the back/mask check so thin
+            // ground edges obey the same solid as the secondary ray marcher.
+            float nearest=-.15f;
+            #pragma clang loop unroll(disable)
+            for(int i=0;i<6;i++) {
+                if(rayPoint.y<limits[i].x || rayPoint.y>limits[i].y) continue;
+                float3 q=float3(abs(rayPoint.x),rayPoint.y,0);
+                Profile outline=bladeProfile(i,q.y);
+                if(bladeMask(q,i,outline)>.0001f) continue;
+                float front=-blade(q,i,true,true);
+                if(front<=nearest || front>.32f) continue;
+                q.z=front;
+                if(blade(q,i,true)<max(.000008f,pixel*.008f)) {
+                    nearest=front;s={0,10+i};hit=true;
+                }
+            }
+            if(hit) ray.z=nearest;
+        } else if(rayPoint.y<.26f && abs(rayPoint.x)<=.085f) {
+            // Below the guard, the center ray can only meet the sword. Its
+            // authored front has an exact intersection; retain the closed
+            // back, lateral silhouette and end-cap checks from its field.
+            ray.z=swordFront(ray);
+            if(sword(ray)<max(.000008f,pixel*.008f)) { s={0,1};hit=true; }
+        } else {
+            // Camera rays keep x/y fixed. Evaluate the continuous cubic guard
+            // outline once, rather than repeating its closest-point search at
+            // every depth step. Reflected and shadow rays retain the full field.
+            float cachedGuardOutline=1e6f;
+            float4 cachedGuardBody=float4(1e6f);
+            if(rayPoint.y>.26f && rayPoint.y<.58f && abs(rayPoint.x)<.17f) {
+                cachedGuardOutline=guardMask(float2(abs(rayPoint.x),rayPoint.y));
+                // Mask, front, back and bevel scale depend only on this ray's
+                // fixed x/y. The swept rim and all secondary fields stay 3D.
+                cachedGuardBody=guardBody(ray,cachedGuardOutline);
+            }
+            for(int i=0;i<112;i++) {
+                // The remaining primary solids retain their closed 3D march.
+                s=scene(ray,true,cachedGuardOutline,cachedGuardBody);
+                if(s.d<max(.000008f,pixel*.008f)) { hit=true;break; }
+                float step=max(s.d,.000008f);
+                ray.z-=step;
+                if(ray.z<-.15f) break;
+            }
+        }
+        if(hit) {
+            float normalStep=s.id>=10 ? max(.000035f,pixel*.12f) : max(.00010f,pixel*.32f);
+            if(s.id==1) normalStep=min(max(.000035f,pixel*.12f),max(.000008f,swordWidth(ray.y)*.08f));
+            float3 n=s.id==1 ? swordFrontNormal(ray,normalStep) : (s.id>=10 ? bladeFrontNormal(ray,normalStep,s.id-10) : normalAt(ray,normalStep,s.id));
+            SteelParts sp=steelParts(aresData,ray,n,s.id,pixel,cache);
+            o.cov=edgeCoverage;o.z=ray.z;o.color=sp.color;o.breath=sp.breath;o.fw=sp.reflectWeight;o.r=sp.r;o.rough=sp.rough;o.fin=s.id>=10;
+        }
+    }
+    return o;
+}
+
+
+// ---- G-buffer packing: 16 bytes/pixel -------------------------------------------------------
+// target 0 rgba16Float : static radiance (coverage-weighted, at mean breathing), static bloom
+// targets 1+2 (rgb10a2Unorm + rgba8Unorm) : one exact 64-bit word, see ARES v3 PLAN.md
+//   [0,10) [10,20) octahedral reflection direction of the representative (weighted mean) sample
+//   [20,34) depth z of the covered samples   [34,40) log roughness   [40,47) log dynamic reflect weight
+//   [47,51) [51,55) [55,57) sqrt(breathing slope / static radiance), r g b   [57] fin   [58,64) coverage
+float2 octEncode(float3 n) {
+    n/=abs(n.x)+abs(n.y)+abs(n.z);
+    float2 e=n.z>=0 ? n.xy : (1-abs(n.yx))*select(float2(-1),float2(1),n.xy>=0);
+    return e*.5f+.5f;
+}
+float3 octDecode(float2 e) {
+    e=e*2-1;
+    float3 n=float3(e,1-abs(e.x)-abs(e.y));
+    float t=max(-n.z,0.0f);
+    n.xy+=select(float2(t),float2(-t),n.xy>=0);
+    return normalize(n);
+}
+void putBits(thread uint2 &w,uint offset,uint count,uint value) {
+    value&=(1u<<count)-1u;
+    if(offset<32u) { w.x|=value<<offset; if(offset+count>32u) w.y|=value>>(32u-offset); }
+    else w.y|=value<<(offset-32u);
+}
+uint getBits(uint2 w,uint offset,uint count) {
+    uint v=offset<32u ? (w.x>>offset)|(offset+count>32u ? w.y<<(32u-offset) : 0u) : w.y>>(offset-32u);
+    return v&((1u<<count)-1u);
+}
+uint quantize(float x,float levels) { return uint(clamp(x,0.0f,1.0f)*levels+.5f); }
+constant float ZMIN=-.16f, ZRANGE=.50f;
+constant float RMIN=-4.64385619f, RRANGE=4.64385619f;     // log2 roughness in [1/25, 1]
+constant float FMIN=-9.96578428f, FRANGE=11.0f;           // log2 weight in [1/1000, 2]
+constant float BETA=3.2f;
+
+
+__attribute__((always_inline)) inline EnergySource energySourceXH(float y,int channel,float time,float pulse) {
+    constexpr bool needZ=false;
+    // Every emitter has compact longitudinal support. Outside that support
+    // its heat is exactly zero, so no profile, noise or surface work is needed.
+    bool inactive=false;
+    if(channel==0) inactive=y<=-.755f || y>=.435f;
+    else if(channel==1) inactive=y<=limits[0].x || y>=min(limits[0].y,.575f);
+    else if(channel==2) inactive=y<=limits[3].x || y>=limits[3].y;
+    else if(channel==3) inactive=y<=limits[2].x || y>=limits[2].y;
+    else if(channel==4) inactive=y<=.424f || y>=.518f;
+    else if(channel==5) inactive=y<=.382f || y>=.440f;
+    else if(channel==6) inactive=y<=.510f || y>=.548f;
+    else if(channel==7) inactive=y<=.814f || y>=.896f;
+    else if(channel==8) inactive=y<=-.5494f || y>=-.2965f;
+    if(inactive) return {0,0,.001f,0,0};
+    float flow=channel>5 ? 0.0f : .60f+.40f*noise3(float3(y*37-float(channel)*2.3f,time*.13f,float(channel)*3.7f));
+    if(channel==0) {
+        float fuller=fullerFade(y);
+        float gate=fuller*(1-smoothstep(.405f,.435f,y));
+        float heat=(.035f+1.45f*exp(-sq((y-.055f)/.15f))+.36f*exp(-sq((y-.37f)/.038f))
+            +.90f*exp(-sq((y+.27f)/.095f))+.14f*exp(-sq((y+.73f)/.22f)))*gate;
+        float x=.00028f*fuller*sin(y*26+time*.10f);
+        float width=fuller*min(swordWidth(y)*.10f,.0011f+.0027f*heat*(.6f+.4f*flow));
+        float center=needZ ? mix(swordFront(float3(x,y,0))+.009f,.090f,smoothstep(.30f,.40f,y)) : 0.0f;
+        return {x,center,width,heat*flow*pulse,0};
+    }
+    if(channel==5) {
+        float gate=smoothstep(.382f,.392f,y)*(1-smoothstep(.427f,.440f,y));
+        if(gate<=0.0f) return {0,0,.001f,0,0};
+        float x=.016f*smoothstep(.386f,.435f,y);
+        float flare=exp(-sq((y-.405f)/.014f));
+        float floor=0.0f;
+        if(needZ) { float2 faces=guardFaces(float3(x,y,0)); floor=min(faces.x,faces.y); }
+        return {x,floor+.0045f,.0011f+.0013f*flare,(.10f+1.35f*flare)*gate*flow*pulse,.30f};
+    }
+    if(channel==6) {
+        float gate=smoothstep(.510f,.520f,y)*(1-smoothstep(.538f,.548f,y));
+        return {max(.0005f,(.543f-y)*.65f),.115f,.0008f,.25f*gate*pulse,-.65f};
+    }
+    if(channel==4) {
+        Profile ring=profile8(y);
+        float gate=smoothstep(.424f,.434f,y)*(1-smoothstep(.506f,.518f,y));
+        return {max(.001f,ring.w-.0015f),.080f,.0010f,(.018f+.18f*exp(-sq((y-.468f)/.018f)))*gate*flow*pulse,ring.dw};
+    }
+    if(channel==7) {
+        Profile opening=profile21(y);
+        float gate=smoothstep(.814f,.826f,y)*(1-smoothstep(.887f,.896f,y));
+        float heat=.012f+.44f*exp(-sq((y-.842f)/.016f));
+        float flare=smoothstep(.818f,.846f,y)*(1-smoothstep(.850f,.861f,y));
+        return {max(opening.w-.0007f,.0003f),.026f,.0007f+.0038f*flare,heat*gate*pulse,opening.dw};
+    }
+    if(channel==8) {
+        Profile b=profile15(y);
+        float gate=smoothstep(-.5494f,-.490f,y)*(1-smoothstep(-.32f,-.2965f,y));
+        float heat=(.012f+.18f*exp(-sq((y+.42f)/.13f)))*gate*pulse;
+        return {b.x+b.w-.0006f,-.017f+.025f*sin(y*6+5),.0008f+.001f*heat,heat,b.dx+b.dw};
+    }
+    int bladeID=channel==1 ? 0 : (channel==2 ? 3 : 2);
+    Profile b=(bladeID==3 || needZ) ? bladeProfile(bladeID,y) : Profile{0,1,0,0};
+    float side=bladeID==2 ? 1.0f : -1.0f;
+    float gate=smoothstep(limits[bladeID].x,limits[bladeID].x+.10f,y)*(1-smoothstep(limits[bladeID].y-.08f,limits[bladeID].y,y));
+    float heat=bladeID==2 ? (.012f+.55f*exp(-sq((y+.36f)/.14f)))
+        : (bladeID==3 ? .55f*exp(-sq((y-.02f)/.14f))
+        : (.035f+.90f*exp(-sq((y-.28f)/.060f))+.10f*exp(-sq((y-.39f)/.045f))+(.08f*exp(-sq((y+.20f)/.16f))+1.52f*exp(-sq((y+.20f)/.075f)))));
+    if(bladeID==0) gate*=1-smoothstep(.42f,.575f,y);
+    float radius=.0011f+.0032f*heat*(.6f+.4f*flow);
+    float x=b.x+side*(b.w-.001f)+.0004f*sin(y*58+time*.10f+float(channel));
+    float z=depths[bladeID]+.023f+.025f*sin(y*6+float(bladeID));
+    float slope=b.dx+side*b.dw;
+    if(bladeID==0) {
+        Profile channel=profile13(y);
+        x=channel.x+.00035f*sin(y*58+time*.10f);
+        slope=channel.dx;
+        if(needZ) {
+        Profile frame=profile7(y);
+        float thicknessWidth=mix(frame.w,b.w,smoothstep(.24f,.40f,y));
+        float h=.030f*tanh(thicknessWidth*18.0f);
+        float base=depths[0]+.025f*sin(y*6)*(1-smoothstep(.15f,.30f,y));
+        float lateral=x-profile14(y).x;
+        float crestRadius=mix(.0005f,min(.0016f,b.w*.60f),smoothstep(.49f,.61f,y));
+        float tipFacet=min(.0011f,b.w*.30f)*smoothstep(.48f,.60f,y);
+        float roundLateral=max(abs(lateral)-tipFacet,0.0f);
+        float facetRoll=.10f*smoothstep(.06f,.18f,y)*(1-smoothstep(.30f,.40f,y));
+        float sculpted=base+h*.96f-(.49f-facetRoll)*sqrt(sq(roundLateral)+sq(crestRadius))-(.13f-facetRoll)*lateral;
+        float hollow=.03f+.30f*smoothstep(.24f,.40f,y)*(1-smoothstep(.59f,.69f,y));
+        sculpted-=mix(hollow,.08f,smoothstep(-.002f,.002f,lateral))*sq(lateral)/max(frame.w,.002f);
+        z=sculpted-.0045f;
+        }
+    }
+    if(bladeID==2) {
+        Profile gap=profile16(y);
+        x=gap.x;slope=gap.dx;
+        z=depths[2]-.017f+.025f*sin(y*6+2.0f);
+        heat*=.70f;radius*=1.125f;
+    }
+    return {x,z,radius,heat*gate*flow*pulse,slope};
+}
+__attribute__((noinline)) EnergySource energySourceZ(float y,int channel,float time,float pulse) {
+    constexpr bool needZ=true;
+    // Every emitter has compact longitudinal support. Outside that support
+    // its heat is exactly zero, so no profile, noise or surface work is needed.
+    bool inactive=false;
+    if(channel==0) inactive=y<=-.755f || y>=.435f;
+    else if(channel==1) inactive=y<=limits[0].x || y>=min(limits[0].y,.575f);
+    else if(channel==2) inactive=y<=limits[3].x || y>=limits[3].y;
+    else if(channel==3) inactive=y<=limits[2].x || y>=limits[2].y;
+    else if(channel==4) inactive=y<=.424f || y>=.518f;
+    else if(channel==5) inactive=y<=.382f || y>=.440f;
+    else if(channel==6) inactive=y<=.510f || y>=.548f;
+    else if(channel==7) inactive=y<=.814f || y>=.896f;
+    else if(channel==8) inactive=y<=-.5494f || y>=-.2965f;
+    if(inactive) return {0,0,.001f,0,0};
+    float flow=channel>5 ? 0.0f : .60f+.40f*noise3(float3(y*37-float(channel)*2.3f,time*.13f,float(channel)*3.7f));
+    if(channel==0) {
+        float fuller=fullerFade(y);
+        float gate=fuller*(1-smoothstep(.405f,.435f,y));
+        float heat=(.035f+1.45f*exp(-sq((y-.055f)/.15f))+.36f*exp(-sq((y-.37f)/.038f))
+            +.90f*exp(-sq((y+.27f)/.095f))+.14f*exp(-sq((y+.73f)/.22f)))*gate;
+        float x=.00028f*fuller*sin(y*26+time*.10f);
+        float width=fuller*min(swordWidth(y)*.10f,.0011f+.0027f*heat*(.6f+.4f*flow));
+        float center=needZ ? mix(swordFront(float3(x,y,0))+.009f,.090f,smoothstep(.30f,.40f,y)) : 0.0f;
+        return {x,center,width,heat*flow*pulse,0};
+    }
+    if(channel==5) {
+        float gate=smoothstep(.382f,.392f,y)*(1-smoothstep(.427f,.440f,y));
+        if(gate<=0.0f) return {0,0,.001f,0,0};
+        float x=.016f*smoothstep(.386f,.435f,y);
+        float flare=exp(-sq((y-.405f)/.014f));
+        float floor=0.0f;
+        if(needZ) { float2 faces=guardFaces(float3(x,y,0)); floor=min(faces.x,faces.y); }
+        return {x,floor+.0045f,.0011f+.0013f*flare,(.10f+1.35f*flare)*gate*flow*pulse,.30f};
+    }
+    if(channel==6) {
+        float gate=smoothstep(.510f,.520f,y)*(1-smoothstep(.538f,.548f,y));
+        return {max(.0005f,(.543f-y)*.65f),.115f,.0008f,.25f*gate*pulse,-.65f};
+    }
+    if(channel==4) {
+        Profile ring=profile8(y);
+        float gate=smoothstep(.424f,.434f,y)*(1-smoothstep(.506f,.518f,y));
+        return {max(.001f,ring.w-.0015f),.080f,.0010f,(.018f+.18f*exp(-sq((y-.468f)/.018f)))*gate*flow*pulse,ring.dw};
+    }
+    if(channel==7) {
+        Profile opening=profile21(y);
+        float gate=smoothstep(.814f,.826f,y)*(1-smoothstep(.887f,.896f,y));
+        float heat=.012f+.44f*exp(-sq((y-.842f)/.016f));
+        float flare=smoothstep(.818f,.846f,y)*(1-smoothstep(.850f,.861f,y));
+        return {max(opening.w-.0007f,.0003f),.026f,.0007f+.0038f*flare,heat*gate*pulse,opening.dw};
+    }
+    if(channel==8) {
+        Profile b=profile15(y);
+        float gate=smoothstep(-.5494f,-.490f,y)*(1-smoothstep(-.32f,-.2965f,y));
+        float heat=(.012f+.18f*exp(-sq((y+.42f)/.13f)))*gate*pulse;
+        return {b.x+b.w-.0006f,-.017f+.025f*sin(y*6+5),.0008f+.001f*heat,heat,b.dx+b.dw};
+    }
+    int bladeID=channel==1 ? 0 : (channel==2 ? 3 : 2);
+    Profile b=(bladeID==3 || needZ) ? bladeProfile(bladeID,y) : Profile{0,1,0,0};
+    float side=bladeID==2 ? 1.0f : -1.0f;
+    float gate=smoothstep(limits[bladeID].x,limits[bladeID].x+.10f,y)*(1-smoothstep(limits[bladeID].y-.08f,limits[bladeID].y,y));
+    float heat=bladeID==2 ? (.012f+.55f*exp(-sq((y+.36f)/.14f)))
+        : (bladeID==3 ? .55f*exp(-sq((y-.02f)/.14f))
+        : (.035f+.90f*exp(-sq((y-.28f)/.060f))+.10f*exp(-sq((y-.39f)/.045f))+(.08f*exp(-sq((y+.20f)/.16f))+1.52f*exp(-sq((y+.20f)/.075f)))));
+    if(bladeID==0) gate*=1-smoothstep(.42f,.575f,y);
+    float radius=.0011f+.0032f*heat*(.6f+.4f*flow);
+    float x=b.x+side*(b.w-.001f)+.0004f*sin(y*58+time*.10f+float(channel));
+    float z=depths[bladeID]+.023f+.025f*sin(y*6+float(bladeID));
+    float slope=b.dx+side*b.dw;
+    if(bladeID==0) {
+        Profile channel=profile13(y);
+        x=channel.x+.00035f*sin(y*58+time*.10f);
+        slope=channel.dx;
+        if(needZ) {
+        Profile frame=profile7(y);
+        float thicknessWidth=mix(frame.w,b.w,smoothstep(.24f,.40f,y));
+        float h=.030f*tanh(thicknessWidth*18.0f);
+        float base=depths[0]+.025f*sin(y*6)*(1-smoothstep(.15f,.30f,y));
+        float lateral=x-profile14(y).x;
+        float crestRadius=mix(.0005f,min(.0016f,b.w*.60f),smoothstep(.49f,.61f,y));
+        float tipFacet=min(.0011f,b.w*.30f)*smoothstep(.48f,.60f,y);
+        float roundLateral=max(abs(lateral)-tipFacet,0.0f);
+        float facetRoll=.10f*smoothstep(.06f,.18f,y)*(1-smoothstep(.30f,.40f,y));
+        float sculpted=base+h*.96f-(.49f-facetRoll)*sqrt(sq(roundLateral)+sq(crestRadius))-(.13f-facetRoll)*lateral;
+        float hollow=.03f+.30f*smoothstep(.24f,.40f,y)*(1-smoothstep(.59f,.69f,y));
+        sculpted-=mix(hollow,.08f,smoothstep(-.002f,.002f,lateral))*sq(lateral)/max(frame.w,.002f);
+        z=sculpted-.0045f;
+        }
+    }
+    if(bladeID==2) {
+        Profile gap=profile16(y);
+        x=gap.x;slope=gap.dx;
+        z=depths[2]-.017f+.025f*sin(y*6+2.0f);
+        heat*=.70f;radius*=1.125f;
+    }
+    return {x,z,radius,heat*gate*flow*pulse,slope};
+}
+float3 energyRadianceFast(constant uchar* aresData,float2 p,float surfaceZ,float time,float pixel,float pulse,thread float &transmission,float backgroundAmount,thread float2 &bloomFlow,bool doBloom) {
+    if(abs(p.x)>.75f || abs(p.y)>1.0f) return float3(0);
+    float3 light=0;
+    #pragma clang loop unroll(disable)
+    for(int i=0;i<9;i++) {
+        EnergySource e=energySourceXH(p.y,i,time,pulse);
+        if(e.heat<=0.0f) continue;
+
+        float dx=i==0 ? p.x-e.x : abs(p.x-(i==4 ? keyholeCenter(p.y) : 0.0f))-e.x;
+        float d=abs(dx)/sqrt(1+min(e.slope*e.slope,2.25f));
+        float radius=max(e.radius,pixel*.30f);
+        bool near=i==0 ? (abs(dx)<=radius*3.0f && e.heat>=.001f) : (i==1 ? (d<radius*4.5f && e.heat>.005f)
+            : ((i==3 || i==5 || i==7) ? (d<radius*3.0f && e.heat>.005f) : d<radius*6.8f));
+        if(near) e.z=energySourceZ(p.y,i,time,pulse).z;
+        // Static-bloom flicker: this emitter's share of the halo at this row (centre-tap kernel)
+        // times its flow averaged over the five bloom rows.
+        if(doBloom && i<6) {
+            float distance=abs(dx);
+            float tight=i==0 ? .35f*exp(-distance/.008f) : .45f*exp(-distance/.010f);
+            float soft=i==0 ? .09f*exp(-distance/.022f) : (i>=4 ? .12f*exp(-distance/.025f) : .14f*exp(-distance/.022f));
+            float atmosphere=i==0 ? .006f : (i>=4 ? .010f : .030f);
+            float share=e.heat*(tight+soft+atmosphere*exp(-distance/.13f)*backgroundAmount);
+            if(share>=1e-5f) {
+                // the five bloom rows' flows, weighted .08/.23/.38/.23/.08, sampled at three rows
+                float flow=0;
+                for(int tap=-1;tap<=1;tap++)
+                    flow+=(tap==0 ? .38f : .31f)*(.60f+.40f*noise3(float3((p.y+float(tap)*.0302f)*37-float(i)*2.3f,time*.13f,float(i)*3.7f)));
+                bloomFlow+=float2(share*flow,share);
+            }
+        }
+        if(i==0) {
+            float4 volume=fullerVolume(p,surfaceZ,time,pixel,e);
+            light+=volume.xyz;
+            transmission*=volume.w;
+        } else if(i==1) {
+            float4 volume=finVolume(aresData,p,surfaceZ,time,pixel,e);
+            light+=volume.xyz;
+            transmission*=volume.w;
+        } else if(i==3 || i==5 || i==7) {
+            // Integrate a thin luminous volume inside the carved channel.
+            // Each depth sample is obscured by the actual steel surface.
+            // Compact turbulent cells form soft hot patches rather than a line.
+            float densityIntegral=0,hotIntegral=0;
+            if(d<radius*3.0f && e.heat>.005f) {
+                float thickness=(i==1 || i==3) ? radius*1.25f : .007f;
+                #pragma clang loop unroll(disable)
+                for(int k=0;k<7;k++) {
+                    float dz=(1.0f-2.0f*(float(k)+.5f)/7.0f)*thickness;
+                    float z=e.z+dz;
+                    float obscured=smoothstep(-pixel*.20f,pixel*.20f,z-surfaceZ);
+                    if(obscured<=0.0f) continue;
+                    float envelope=exp(-1.6f*(sq(d/radius)+sq(dz/thickness)));
+                    float3 q=float3(dx*420.0f,p.y*112.0f-time*.10f,dz*520.0f+float(i)*3.1f);
+                    float density=.80f*noise3(q)+.20f*noise3(q*1.91f+float3(4.1f,7.7f,time*.035f));
+                    densityIntegral+=(.20f+.80f*density)*envelope*obscured/7.0f;
+                    // Hot cells occupy a wavering interior lane; the cooler
+                    // surrounding medium keeps the broader crimson envelope.
+                    float hotLaneWidth=mix(4.2f,2.8f,smoothstep(-.08f,.08f,p.y));
+                    float hotLane=i==1 ? exp(-hotLaneWidth*sq(dx/radius+.18f+(density-.5f)*.45f)) : 1.0f;
+                    hotIntegral+=pow(smoothstep(.46f,.71f,density),2.0f)*hotLane*envelope*obscured/7.0f;
+                }
+            }
+            float hotRegion=i==7 ? exp(-sq((p.y-.842f)/.012f)) : (i==5 ? exp(-sq((p.y-.405f)/.012f)) : max(1.30f*exp(-sq((p.y+.200f)/.014f)),.90f*exp(-sq((p.y-.269f)/.017f))));
+            if(i==3) hotRegion=exp(-sq((p.y+.37f)/.085f));
+            float hotPower=i==3 ? e.heat*.45f : pow(e.heat,3.0f);
+            light+=float3(5.0f,.024f,.0016f)*e.heat*densityIntegral*1.20f;
+            light+=float3(7.0f,4.5f,1.8f)*hotPower*hotIntegral*hotRegion*2.0f;
+        } else if(near) {
+            float visible=smoothstep(-radius*.50f,radius*.50f,e.z-surfaceZ);
+            float internal=.55f*noise3(float3(dx*380,p.y*88-time*.11f,time*.045f+float(i)*4));
+            internal+=.45f*noise3(float3(dx*500,p.y*150-time*.12f,time*.04f+float(i)*7));
+            float core=e.heat*exp(-pow(d/radius,1.45f))*(.55f+.65f*internal);
+            float hotStructure=pow(smoothstep(.48f,.80f,internal),2.5f);
+            float hot=pow(e.heat,3.0f)*exp(-sq(d/(radius*.40f)))*hotStructure;
+            if(i==2) { core*=.72f; hot*=.40f; }
+            light+=(float3(5.0f,.024f,.0016f)*core+float3(4.0f,2.2f,.50f)*hot)*visible;
+        }
+        // Optical bloom is composited after the surfaces, so it also softens
+        // the neighboring silver edges instead of disappearing under them.
+        float mistWidth=i==0 ? .012f : (i>=4 ? .015f : .016f);
+        float mistStrength=i==0 ? .035f : (i>=4 ? .045f : .055f);
+        float mistEnvelope=sq(abs(dx)/mistWidth);
+        if(mistEnvelope<14.0f) {
+            float mist=mistStrength*e.heat*exp(-mistEnvelope)*(.25f+.75f*noise3(float3(p*63,time*.07f+float(i)*2)));
+            light+=float3(1,.006f,.0015f)*mist;
+        }
+    }
+    if(abs(p.x)>.022f && abs(p.x)<.125f && p.y>.455f && p.y<.515f) {
+        float3 source=shoulderPocket(p);
+        float d=length(p-source.xy),radius=max(.0012f,pixel*.30f);
+        float heat=.26f*(p.x<0 ? .65f : 1.0f)*pulse;
+        float visible=smoothstep(-radius*.5f,radius*.5f,source.z-surfaceZ);
+        light+=float3(4.0f,.020f,.001f)*heat*exp(-pow(d/radius,1.6f))*visible;
+        light+=float3(1,.006f,.0015f)*heat*(.16f*exp(-d/.007f)+.025f*exp(-d/.022f));
+    }
+    return light;
+}
+
+float3 energyBloomFast(float2 p,float time,float pulse,float backgroundAmount) {
+    if(abs(p.x)>.95f || abs(p.y)>1.15f) return float3(0);
+    float total=0;
+    #pragma clang loop unroll(disable)
+    for(int i=0;i<9;i++) {
+        float halo=0,aura=0;
+        for(int tap=-2;tap<=2;tap++) {
+            float dy=float(tap)*.024f;
+            EnergySource near=energySourceXH(p.y+dy,i,time,pulse);
+            if(near.heat<=0.0f) continue;
+            float deltaX=i==0 ? p.x-near.x : abs(p.x-(i==4 ? keyholeCenter(p.y+dy) : 0.0f))-near.x;
+            float distance=length(float2(deltaX,dy));
+            float weight=tap==0 ? .38f : (abs(tap)==1 ? .23f : .08f);
+            float tight=i==0 ? .35f*exp(-distance/.008f) : .45f*exp(-distance/.010f);
+            float soft=i==0 ? .09f*exp(-distance/.022f) : (i>=4 ? .12f*exp(-distance/.025f) : .14f*exp(-distance/.022f));
+            float atmosphere=i==0 ? .006f : (i>=4 ? .010f : .030f);
+            halo+=near.heat*weight*(tight+soft);
+            aura+=near.heat*weight*atmosphere*exp(-distance/.13f)*backgroundAmount;
+        }
+        total+=halo+aura;
+    }
+    return float3(1,.006f,.0015f)*total;
+}
+
+float4 aresMistFast(float2 p,float time,float pulse) {
+    float support=(1.0f-smoothstep(.50f,.90f,abs(p.x)))
+        *(1.0f-smoothstep(.52f,.96f,abs(p.y+.12f)));
+    if(support<=0.0f) return float4(0,0,0,1);
+    float light=0;
+    for(int channel=0;channel<4;channel++) {
+        EnergySource source=energySourceXH(p.y,channel,time,pulse);
+        if(source.heat<=0.0f) continue;
+        float dx=channel==0 ? p.x-source.x : abs(p.x)-source.x;
+        light+=source.heat*exp(-sq(dx/.17f));
+    }
+    light+=.075f*exp(-sq(p.x/.43f)-sq((p.y+.22f)/.42f));
+    float transmission=1.0f;
+    float3 radiance=0;
+    constexpr float step=.065f;
+    for(int k=0;k<6;k++) {
+        float z=-.20f-(float(k)+.5f)*step;
+        float3 q=float3(p.x,p.y-time*.008f,z);
+        q.x+=.050f*sin(q.y*5.5f+z*6.0f-time*.037f);
+        float curl=noise3(q*float3(4.7f,3.6f,6.2f)+float3(3.2f,0,time*.012f))-.5f;
+        q.xy+=float2(.14f*curl,.055f*curl);
+        float3 f=q*float3(9.5f,6.8f,8.5f);
+        float broad=noise3(f+float3(0,3.7f,0));
+        float detail=noise3(f*2.03f+float3(9.2f,1.7f,4.8f));
+        float cloud=smoothstep(.32f,.78f,.72f*broad+.28f*detail);
+        float fold=q.y*23.0f+q.x*8.0f+z*11.0f+curl*11.0f;
+        float wisp=pow(.5f+.5f*sin(fold),3.0f);
+        float envelope=exp(-sq(p.x/.66f)-sq((p.y+.16f)/.66f));
+        float density=cloud*(.16f+.84f*wisp)*support*envelope;
+        float alpha=1.0f-exp(-density*step*2.0f);
+        float3 scattering=float3(.018f,.019f,.022f)+float3(.52f,.008f,.0035f)*light;
+        radiance+=transmission*alpha*scattering;
+        transmission*=1.0f-alpha;
+    }
+    return float4(radiance,transmission);
+}
+
+EnergySource energyTableSource(float y,int channel) {
+    constexpr bool needZ=false; constexpr float pulse=1.0f; constexpr float time=0.0f;
+    // Every emitter has compact longitudinal support. Outside that support
+    // its heat is exactly zero, so no profile, noise or surface work is needed.
+    bool inactive=false;
+    if(channel==0) inactive=y<=-.755f || y>=.435f;
+    else if(channel==1) inactive=y<=limits[0].x || y>=min(limits[0].y,.575f);
+    else if(channel==2) inactive=y<=limits[3].x || y>=limits[3].y;
+    else if(channel==3) inactive=y<=limits[2].x || y>=limits[2].y;
+    else if(channel==4) inactive=y<=.424f || y>=.518f;
+    else if(channel==5) inactive=y<=.382f || y>=.440f;
+    else if(channel==6) inactive=y<=.510f || y>=.548f;
+    else if(channel==7) inactive=y<=.814f || y>=.896f;
+    else if(channel==8) inactive=y<=-.5494f || y>=-.2965f;
+    if(inactive) return {0,0,.001f,0,0};
+    constexpr float flow=1.0f;
+    if(channel==0) {
+        float fuller=fullerFade(y);
+        float gate=fuller*(1-smoothstep(.405f,.435f,y));
+        float heat=(.035f+1.45f*exp(-sq((y-.055f)/.15f))+.36f*exp(-sq((y-.37f)/.038f))
+            +.90f*exp(-sq((y+.27f)/.095f))+.14f*exp(-sq((y+.73f)/.22f)))*gate;
+        float x=.00028f*fuller;
+        float width=fuller*min(swordWidth(y)*.10f,.0011f+.0027f*heat*(.6f+.4f*flow));
+        float center=needZ ? mix(swordFront(float3(x,y,0))+.009f,.090f,smoothstep(.30f,.40f,y)) : 0.0f;
+        return {x,center,width,heat*flow*pulse,0};
+    }
+    if(channel==5) {
+        float gate=smoothstep(.382f,.392f,y)*(1-smoothstep(.427f,.440f,y));
+        if(gate<=0.0f) return {0,0,.001f,0,0};
+        float x=.016f*smoothstep(.386f,.435f,y);
+        float flare=exp(-sq((y-.405f)/.014f));
+        float floor=0.0f;
+        if(needZ) { float2 faces=guardFaces(float3(x,y,0)); floor=min(faces.x,faces.y); }
+        return {x,floor+.0045f,.0011f+.0013f*flare,(.10f+1.35f*flare)*gate*flow*pulse,.30f};
+    }
+    if(channel==6) {
+        float gate=smoothstep(.510f,.520f,y)*(1-smoothstep(.538f,.548f,y));
+        return {max(.0005f,(.543f-y)*.65f),.115f,.0008f,.25f*gate*pulse,-.65f};
+    }
+    if(channel==4) {
+        Profile ring=profile8(y);
+        float gate=smoothstep(.424f,.434f,y)*(1-smoothstep(.506f,.518f,y));
+        return {max(.001f,ring.w-.0015f),.080f,.0010f,(.018f+.18f*exp(-sq((y-.468f)/.018f)))*gate*flow*pulse,ring.dw};
+    }
+    if(channel==7) {
+        Profile opening=profile21(y);
+        float gate=smoothstep(.814f,.826f,y)*(1-smoothstep(.887f,.896f,y));
+        float heat=.012f+.44f*exp(-sq((y-.842f)/.016f));
+        float flare=smoothstep(.818f,.846f,y)*(1-smoothstep(.850f,.861f,y));
+        return {max(opening.w-.0007f,.0003f),.026f,.0007f+.0038f*flare,heat*gate*pulse,opening.dw};
+    }
+    if(channel==8) {
+        Profile b=profile15(y);
+        float gate=smoothstep(-.5494f,-.490f,y)*(1-smoothstep(-.32f,-.2965f,y));
+        float heat=(.012f+.18f*exp(-sq((y+.42f)/.13f)))*gate*pulse;
+        return {b.x+b.w-.0006f,-.017f+.025f*sin(y*6+5),.0008f+.001f*heat,heat,b.dx+b.dw};
+    }
+    int bladeID=channel==1 ? 0 : (channel==2 ? 3 : 2);
+    Profile b=(bladeID==3 || needZ) ? bladeProfile(bladeID,y) : Profile{0,1,0,0};
+    float side=bladeID==2 ? 1.0f : -1.0f;
+    float gate=smoothstep(limits[bladeID].x,limits[bladeID].x+.10f,y)*(1-smoothstep(limits[bladeID].y-.08f,limits[bladeID].y,y));
+    float heat=bladeID==2 ? (.012f+.55f*exp(-sq((y+.36f)/.14f)))
+        : (bladeID==3 ? .55f*exp(-sq((y-.02f)/.14f))
+        : (.035f+.90f*exp(-sq((y-.28f)/.060f))+.10f*exp(-sq((y-.39f)/.045f))+(.08f*exp(-sq((y+.20f)/.16f))+1.52f*exp(-sq((y+.20f)/.075f)))));
+    if(bladeID==0) gate*=1-smoothstep(.42f,.575f,y);
+    float radius=.0011f+.0032f*heat*(.6f+.4f*flow);
+    float x=b.x+side*(b.w-.001f);
+    float z=depths[bladeID]+.023f+.025f*sin(y*6+float(bladeID));
+    float slope=b.dx+side*b.dw;
+    if(bladeID==0) {
+        Profile channel=profile13(y);
+        x=channel.x;
+        slope=channel.dx;
+        if(needZ) {
+        Profile frame=profile7(y);
+        float thicknessWidth=mix(frame.w,b.w,smoothstep(.24f,.40f,y));
+        float h=.030f*tanh(thicknessWidth*18.0f);
+        float base=depths[0]+.025f*sin(y*6)*(1-smoothstep(.15f,.30f,y));
+        float lateral=x-profile14(y).x;
+        float crestRadius=mix(.0005f,min(.0016f,b.w*.60f),smoothstep(.49f,.61f,y));
+        float tipFacet=min(.0011f,b.w*.30f)*smoothstep(.48f,.60f,y);
+        float roundLateral=max(abs(lateral)-tipFacet,0.0f);
+        float facetRoll=.10f*smoothstep(.06f,.18f,y)*(1-smoothstep(.30f,.40f,y));
+        float sculpted=base+h*.96f-(.49f-facetRoll)*sqrt(sq(roundLateral)+sq(crestRadius))-(.13f-facetRoll)*lateral;
+        float hollow=.03f+.30f*smoothstep(.24f,.40f,y)*(1-smoothstep(.59f,.69f,y));
+        sculpted-=mix(hollow,.08f,smoothstep(-.002f,.002f,lateral))*sq(lateral)/max(frame.w,.002f);
+        z=sculpted-.0045f;
+        }
+    }
+    if(bladeID==2) {
+        Profile gap=profile16(y);
+        x=gap.x;slope=gap.dx;
+        z=depths[2]-.017f+.025f*sin(y*6+2.0f);
+        heat*=.70f;radius*=1.125f;
+    }
+    return {x,z,radius,heat*gate*flow*pulse,slope};
+}
+
+
+// ---- per-row emitter table ------------------------------------------------------------------
+// When the leftmost 18 native columns are pure background (every landscape and the 9:16
+// portrait sizes), fragment_static stores there, for its own row, two 64-bit texels per emitter:
+// [x_static f32 | heat_static f32] and [slope f16 | radius@flow=1 f16 | fuller f16 | 0].
+constant uint TABLE_COLUMNS=18u;
+bool emitterTableEnabled(float2 size) {
+    float aspect=size.x/size.y;
+    float viewHeight=max(2.0f,1.18f/aspect);
+    return size.y>=64.0f && ((float(TABLE_COLUMNS)+.5f)/size.x-.5f)*aspect*viewHeight<-.555f;
+}
+uint2 readWord(texture2d<float> ta,texture2d<float> tb,uint2 texel) {
+    float4 ga=ta.read(texel),gb=tb.read(texel);
+    uint4 ai=uint4(ga*float4(1023,1023,1023,3)+.5f),bi=uint4(gb*255.0f+.5f);
+    return uint2(ai.x|(ai.y<<10)|(ai.z<<20)|(ai.w<<30),bi.x|(bi.y<<8)|(bi.z<<16)|(bi.w<<24));
+}
+bool emitterInactive(float y,int channel) {
+    if(channel==0) return y<=-.755f || y>=.435f;
+    if(channel==1) return y<=limits[0].x || y>=min(limits[0].y,.575f);
+    if(channel==2) return y<=limits[3].x || y>=limits[3].y;
+    if(channel==3) return y<=limits[2].x || y>=limits[2].y;
+    if(channel==4) return y<=.424f || y>=.518f;
+    if(channel==5) return y<=.382f || y>=.440f;
+    if(channel==6) return y<=.510f || y>=.548f;
+    if(channel==7) return y<=.814f || y>=.896f;
+    return y<=-.5494f || y>=-.2965f;
+}
+EnergySource energyFromTable(texture2d<float> ta,texture2d<float> tb,uint row,float y,int channel,float time,float pulse) {
+    if(emitterInactive(y,channel)) return {0,0,.001f,0,0};
+    uint2 a=readWord(ta,tb,uint2(2*channel,row)),b=readWord(ta,tb,uint2(2*channel+1,row));
+    float xs=as_type<float>(a.x),hs=as_type<float>(a.y);
+    half2 sr=as_type<half2>(b.x); float slope=float(sr.x),r1=float(sr.y),fuller=float(as_type<half2>(b.y).x);
+    float flow=channel>5 ? 0.0f : .60f+.40f*noise3(float3(y*37-float(channel)*2.3f,time*.13f,float(channel)*3.7f));
+    float x=xs,radius=r1;
+    if(channel==0) { x=xs*sin(y*26+time*.10f); radius=min(r1,fuller*(.0011f+.0027f*hs*(.6f+.4f*flow))); }
+    else if(channel<=3) {
+        if(channel==1) x=xs+.00035f*sin(y*58+time*.10f);
+        if(channel==2) x=xs+.0004f*sin(y*58+time*.10f+float(channel));
+        float s=channel==3 ? 1.125f : 1.0f;
+        radius=s*.0011f+(r1-s*.0011f)*(.6f+.4f*flow);
+    } else if(channel==8) radius=.0008f+.001f*(hs*pulse);
+    float heat=channel<=5 ? hs*flow*pulse : hs*pulse;
+    return {x,0.0f,radius,heat,slope};
+}
+uint2 emitterTableWord(float y,uint column) {
+    int channel=int(column/2u);
+    EnergySource e=energyTableSource(y,channel);
+    if(column%2u==0u) return uint2(as_type<uint>(e.x),as_type<uint>(e.heat));
+    float r1=e.radius,fuller=0;
+    if(channel==0) { fuller=fullerFade(y); r1=fuller*swordWidth(y)*.10f; }
+    return uint2(as_type<uint>(half2(half(e.slope),half(r1))),as_type<uint>(half2(half(fuller),half(0))));
+}
+
+float3 energyRadianceTable(constant uchar* aresData,float2 p,float surfaceZ,float time,float pixel,float pulse,thread float &transmission,float backgroundAmount,thread float2 &bloomFlow,bool doBloom,texture2d<float> ta,texture2d<float> tb,uint row,bool useTable) {
+    if(abs(p.x)>.75f || abs(p.y)>1.0f) return float3(0);
+    float3 light=0;
+    #pragma clang loop unroll(disable)
+    for(int i=0;i<9;i++) {
+        EnergySource e=useTable ? energyFromTable(ta,tb,row,p.y,i,time,pulse) : energySourceXH(p.y,i,time,pulse);
+        if(e.heat<=0.0f) continue;
+
+        float dx=i==0 ? p.x-e.x : abs(p.x-(i==4 ? keyholeCenter(p.y) : 0.0f))-e.x;
+        float d=abs(dx)/sqrt(1+min(e.slope*e.slope,2.25f));
+        float radius=max(e.radius,pixel*.30f);
+        bool near=i==0 ? (abs(dx)<=radius*3.0f && e.heat>=.001f) : (i==1 ? (d<radius*4.5f && e.heat>.005f)
+            : ((i==3 || i==5 || i==7) ? (d<radius*3.0f && e.heat>.005f) : d<radius*6.8f));
+        if(near) e.z=energySourceZ(p.y,i,time,pulse).z;
+        // Static-bloom flicker: this emitter's share of the halo at this row (centre-tap kernel)
+        // times its flow averaged over the five bloom rows.
+        if(doBloom && i<6) {
+            float distance=abs(dx);
+            float tight=i==0 ? .35f*exp(-distance/.008f) : .45f*exp(-distance/.010f);
+            float soft=i==0 ? .09f*exp(-distance/.022f) : (i>=4 ? .12f*exp(-distance/.025f) : .14f*exp(-distance/.022f));
+            float atmosphere=i==0 ? .006f : (i>=4 ? .010f : .030f);
+            float share=e.heat*(tight+soft+atmosphere*exp(-distance/.13f)*backgroundAmount);
+            if(share>=1e-5f) {
+                // the five bloom rows' flows, weighted .08/.23/.38/.23/.08, sampled at three rows
+                float flow=0;
+                for(int tap=-1;tap<=1;tap++)
+                    flow+=(tap==0 ? .38f : .31f)*(.60f+.40f*noise3(float3((p.y+float(tap)*.0302f)*37-float(i)*2.3f,time*.13f,float(i)*3.7f)));
+                bloomFlow+=float2(share*flow,share);
+            }
+        }
+        if(i==0) {
+            float4 volume=fullerVolume(p,surfaceZ,time,pixel,e);
+            light+=volume.xyz;
+            transmission*=volume.w;
+        } else if(i==1) {
+            float4 volume=finVolume(aresData,p,surfaceZ,time,pixel,e);
+            light+=volume.xyz;
+            transmission*=volume.w;
+        } else if(i==3 || i==5 || i==7) {
+            // Integrate a thin luminous volume inside the carved channel.
+            // Each depth sample is obscured by the actual steel surface.
+            // Compact turbulent cells form soft hot patches rather than a line.
+            float densityIntegral=0,hotIntegral=0;
+            if(d<radius*3.0f && e.heat>.005f) {
+                float thickness=(i==1 || i==3) ? radius*1.25f : .007f;
+                #pragma clang loop unroll(disable)
+                for(int k=0;k<7;k++) {
+                    float dz=(1.0f-2.0f*(float(k)+.5f)/7.0f)*thickness;
+                    float z=e.z+dz;
+                    float obscured=smoothstep(-pixel*.20f,pixel*.20f,z-surfaceZ);
+                    if(obscured<=0.0f) continue;
+                    float envelope=exp(-1.6f*(sq(d/radius)+sq(dz/thickness)));
+                    float3 q=float3(dx*420.0f,p.y*112.0f-time*.10f,dz*520.0f+float(i)*3.1f);
+                    float density=.80f*noise3(q)+.20f*noise3(q*1.91f+float3(4.1f,7.7f,time*.035f));
+                    densityIntegral+=(.20f+.80f*density)*envelope*obscured/7.0f;
+                    // Hot cells occupy a wavering interior lane; the cooler
+                    // surrounding medium keeps the broader crimson envelope.
+                    float hotLaneWidth=mix(4.2f,2.8f,smoothstep(-.08f,.08f,p.y));
+                    float hotLane=i==1 ? exp(-hotLaneWidth*sq(dx/radius+.18f+(density-.5f)*.45f)) : 1.0f;
+                    hotIntegral+=pow(smoothstep(.46f,.71f,density),2.0f)*hotLane*envelope*obscured/7.0f;
+                }
+            }
+            float hotRegion=i==7 ? exp(-sq((p.y-.842f)/.012f)) : (i==5 ? exp(-sq((p.y-.405f)/.012f)) : max(1.30f*exp(-sq((p.y+.200f)/.014f)),.90f*exp(-sq((p.y-.269f)/.017f))));
+            if(i==3) hotRegion=exp(-sq((p.y+.37f)/.085f));
+            float hotPower=i==3 ? e.heat*.45f : pow(e.heat,3.0f);
+            light+=float3(5.0f,.024f,.0016f)*e.heat*densityIntegral*1.20f;
+            light+=float3(7.0f,4.5f,1.8f)*hotPower*hotIntegral*hotRegion*2.0f;
+        } else if(near) {
+            float visible=smoothstep(-radius*.50f,radius*.50f,e.z-surfaceZ);
+            float internal=.55f*noise3(float3(dx*380,p.y*88-time*.11f,time*.045f+float(i)*4));
+            internal+=.45f*noise3(float3(dx*500,p.y*150-time*.12f,time*.04f+float(i)*7));
+            float core=e.heat*exp(-pow(d/radius,1.45f))*(.55f+.65f*internal);
+            float hotStructure=pow(smoothstep(.48f,.80f,internal),2.5f);
+            float hot=pow(e.heat,3.0f)*exp(-sq(d/(radius*.40f)))*hotStructure;
+            if(i==2) { core*=.72f; hot*=.40f; }
+            light+=(float3(5.0f,.024f,.0016f)*core+float3(4.0f,2.2f,.50f)*hot)*visible;
+        }
+        // Optical bloom is composited after the surfaces, so it also softens
+        // the neighboring silver edges instead of disappearing under them.
+        float mistWidth=i==0 ? .012f : (i>=4 ? .015f : .016f);
+        float mistStrength=i==0 ? .035f : (i>=4 ? .045f : .055f);
+        float mistEnvelope=sq(abs(dx)/mistWidth);
+        if(mistEnvelope<14.0f) {
+            float mist=mistStrength*e.heat*exp(-mistEnvelope)*(.25f+.75f*noise3(float3(p*63,time*.07f+float(i)*2)));
+            light+=float3(1,.006f,.0015f)*mist;
+        }
+    }
+    if(abs(p.x)>.022f && abs(p.x)<.125f && p.y>.455f && p.y<.515f) {
+        float3 source=shoulderPocket(p);
+        float d=length(p-source.xy),radius=max(.0012f,pixel*.30f);
+        float heat=.26f*(p.x<0 ? .65f : 1.0f)*pulse;
+        float visible=smoothstep(-radius*.5f,radius*.5f,source.z-surfaceZ);
+        light+=float3(4.0f,.020f,.001f)*heat*exp(-pow(d/radius,1.6f))*visible;
+        light+=float3(1,.006f,.0015f)*heat*(.16f*exp(-d/.007f)+.025f*exp(-d/.022f));
+    }
+    return light;
+}
+
+
+
+struct StaticOut { float4 g0 [[color(0)]]; float4 g1 [[color(1)]]; float4 g2 [[color(2)]]; };
+
+fragment StaticOut fragment_static(constant uchar* aresData [[buffer(2)]],VertexOut in [[stage_in]],constant float4 &viewport [[buffer(3)]]) {
+    float2 res=viewport.xy;
     float aspect=res.x/res.y;
     float viewHeight=max(2.0f,1.18f/aspect);
     float2 p=(in.uv-.5f)*float2(aspect,1)*viewHeight;
     p.y=-p.y;
     float pixel=viewHeight/res.y;
-    // Spatial samples resolve the polished edges and etched channels in small
-    // previews and full-resolution edges. Larger frames use distributed samples.
+    // Identical sample selection to the original frame.
     int samples=coversSculpture(p,pixel*1.2f) ? (res.y<600 ? 4 : (res.y<1400 ? 3 : 2)) : 1;
-    // Resolve the narrow mirror-like cuts on the sword, especially where
-    // the two crests converge near its tip. Their surface stays sharp; more
-    // area samples integrate highlights that would otherwise skip pixels.
     if(p.y<.24f && p.y>-.90f && abs(p.x)<.09f) {
         float width=swordWidth(p.y);
         float cutDistance=min(abs(abs(p.x)-width*swordCrest(p.y)),abs(abs(p.x)-width));
         if(cutDistance<pixel*1.25f) samples=6;
     }
     if(samples>1 && abs(p.x)<.17f && p.y>.27f && p.y<.58f) samples=max(samples,4);
-    // Integrate thin fin cuts over the pixel rather than widening their
-    // geometric normals. This keeps sharp silver edges continuous.
     if(abs(p.x)>.085f && abs(p.x)<.55f && p.y<.73f) {
         for(int i=0;i<6;i++) {
             if(p.y<limits[i].x-pixel || p.y>limits[i].y+pixel) continue;
@@ -14595,35 +15784,231 @@ fragment float4 fragment_ares_animation(constant uchar* aresData [[buffer(2)]],V
             if(edge<pixel*1.4f) samples=max(samples,4);
         }
     }
-    // Preserve the polished sword cuts while reducing repeated lighting on
-    // broad surfaces. Small previews retain their original sample grid.
-    int taps=samples==1 ? 1 : (samples==2 ? 1 : (samples==3 ? 2 : (samples==6 ? 8 : 4)));
-    float4 mist=aresMist(p,time);
-    float4 accumulated=0;
-    ReflectionCache cache={-1,0,float3(0),float3(0),-1,float3(0),float3(0),1};
-    if(res.y<600.0f) {
+    int taps=samples==1 ? 1 : (samples==2 ? 2 : (samples==3 ? 4 : 8));
+    ReflectionCacheS cache={-1,0,float3(0),{float3(0),float3(0)},0,-1,float3(0),float3(0),1};
+    float cov=0,fw=0,zSum=0,rough2=0; float3 color=0,breath=0,rSum=0; bool fin=false;
+    int count=res.y<600.0f ? samples*samples : taps;
+    // A fixed trip count with guarded taps: data-dependent loop exits around this very long
+    // body produced corrupted accumulators on M5 Max (see PLAN.md, "static pass determinism").
+    int maxCount=res.y<600.0f ? 36 : 8;   // grid previews reach 6x6 on sword cuts
     #pragma clang loop unroll(disable)
-    for(int sy=0;sy<samples;sy++) {
-        #pragma clang loop unroll(disable)
-        for(int sx=0;sx<samples;sx++) {
-            float2 offset=((float2(sx,sy)+.5f)/float(samples)-.5f)*pixel;
-            accumulated+=sceneSample(aresData,p+offset,time,pixel,pixel/float(samples),mist,cache);
+    for(int k=0;k<maxCount;k++) {
+        if(k>=count) continue;
+        float2 offset; float width;
+        if(res.y<600.0f) {
+            offset=((float2(k%samples,k/samples)+.5f)/float(samples)-.5f);
+            width=pixel/float(samples);
+        } else {
+            offset=float2(0);
+            if(taps==2) offset=k==0 ? float2(-.25f,-.25f) : float2(.25f,.25f);
+            else if(taps==4) offset=k==0 ? float2(-.375f,-.125f) : (k==1 ? float2(.125f,-.375f) : (k==2 ? float2(.375f,.125f) : float2(-.125f,.375f)));
+            else if(taps==8) offset=float2((float(k)+.5f)/8.0f-.5f,(float((k*5)&7)+.5f)/8.0f-.5f);
+            width=pixel/sqrt(float(taps));
+        }
+        TapS s=sceneSampleStatic(aresData,p+offset*pixel,pixel,width,cache);
+        cov+=s.cov; color+=s.cov*s.color; breath+=s.cov*s.breath; zSum+=s.cov*s.z;
+        float w=s.cov*s.fw; fw+=w; rSum+=w*s.r; rough2+=w*s.rough*s.rough; fin=fin||s.fin;
+    }
+    float inv=1.0f/float(count);
+    StaticOut o;
+    float coverage=cov*inv;
+    // The bloom halo integrates nine emitters over five rows; with their flow frozen at its
+    // mean it is a static field scaled by the breathing pulse (max 12/255 difference at 5K).
+    o.g0=float4(color*inv,energyBloomStatic(p,1.0f-.70f*coverage).x);
+    uint2 word=uint2(0);
+    putBits(word,58,6,quantize(coverage,63));
+    if(cov>0) {
+        float z=zSum/cov;
+        float3 r=fw>0 ? rSum/max(length(rSum),1e-12f) : float3(0,0,1);
+        float rough=fw>0 ? sqrt(rough2/fw) : .30f;
+        float weight=fw*inv;
+        float2 oct=octEncode(r);
+        putBits(word,0,10,quantize(oct.x,1023));
+        putBits(word,10,10,quantize(oct.y,1023));
+        putBits(word,20,14,quantize((z-ZMIN)/ZRANGE,16383));
+        putBits(word,34,6,quantize((log2(max(rough,.04f))-RMIN)/RRANGE,63));
+        putBits(word,40,7,weight<.001f ? 0u : 1u+quantize((log2(weight)-FMIN)/FRANGE,126));
+        float3 beta=sqrt(clamp(BREATH_MEAN*breath/max(color,float3(1e-12f))/BETA,0.0f,1.0f));
+        putBits(word,47,4,quantize(beta.x,15));
+        putBits(word,51,4,quantize(beta.y,15));
+        putBits(word,55,2,quantize(beta.z,3));
+        putBits(word,57,1,fin ? 1u : 0u);
+    }
+    uint column=uint(in.position.x);
+    if(emitterTableEnabled(res) && column<TABLE_COLUMNS) word=emitterTableWord(p.y,column);
+    o.g1=float4(float(word.x&1023u),float((word.x>>10)&1023u),float((word.x>>20)&1023u),0)/1023.0f;
+    o.g1.w=float(word.x>>30)/3.0f;
+    o.g2=float4(float(word.y&255u),float((word.y>>8)&255u),float((word.y>>16)&255u),float(word.y>>24))/255.0f;
+    return o;
+}
+
+
+
+
+
+// aresMist evaluated once per 2x2 pixel quad (at its centre), its six depth samples and four
+// emitter terms shared across the quad's lanes. The medium is smooth over hundreds of pixels,
+// and front-to-back compositing of a single scattering colour reduces exactly to
+// scattering*(1-T), T = product of the samples' transmittances, so the order is free.
+float4 aresMistQuad(float2 p,float time,float pulse,uint role) {
+    float support=(1.0f-smoothstep(.50f,.90f,abs(p.x)))
+        *(1.0f-smoothstep(.52f,.96f,abs(p.y+.12f)));
+    if(support<=0.0f) return float4(0,0,0,1);
+    float light=0;
+    {
+        int channel=int(role);
+        EnergySource source=energySourceXH(p.y,channel,time,pulse);
+        if(source.heat>0.0f) {
+            float dx=channel==0 ? p.x-source.x : abs(p.x)-source.x;
+            light=source.heat*exp(-sq(dx/.17f));
         }
     }
-    accumulated/=float(samples*samples);
+    float keep=1.0f;
+    constexpr float step=.065f;
+    for(int k=int(role);k<6;k+=4) {
+        float z=-.20f-(float(k)+.5f)*step;
+        float3 q=float3(p.x,p.y-time*.008f,z);
+        q.x+=.050f*sin(q.y*5.5f+z*6.0f-time*.037f);
+        float curl=noise3(q*float3(4.7f,3.6f,6.2f)+float3(3.2f,0,time*.012f))-.5f;
+        q.xy+=float2(.14f*curl,.055f*curl);
+        float3 f=q*float3(9.5f,6.8f,8.5f);
+        float broad=noise3(f+float3(0,3.7f,0));
+        float detail=noise3(f*2.03f+float3(9.2f,1.7f,4.8f));
+        float cloud=smoothstep(.32f,.78f,.72f*broad+.28f*detail);
+        float fold=q.y*23.0f+q.x*8.0f+z*11.0f+curl*11.0f;
+        float wisp=pow(.5f+.5f*sin(fold),3.0f);
+        float envelope=exp(-sq(p.x/.66f)-sq((p.y+.16f)/.66f));
+        float density=cloud*(.16f+.84f*wisp)*support*envelope;
+        keep*=1.0f-(1.0f-exp(-density*step*2.0f));
+    }
+    light+=quad_shuffle_xor(light,1); light+=quad_shuffle_xor(light,2);
+    keep*=quad_shuffle_xor(keep,1); keep*=quad_shuffle_xor(keep,2);
+    light+=.075f*exp(-sq(p.x/.43f)-sq((p.y+.22f)/.42f));
+    float3 scattering=float3(.018f,.019f,.022f)+float3(.52f,.008f,.0035f)*light;
+    return float4(scattering*(1.0f-keep),keep);
+}
+
+
+
+// The original integrated the emitters per AA sample. Where its sample count was highest and a
+// luminous volume sits inside the steel (guard channels, the sword's fuller, and every covered
+// pixel of small previews), the emission is integrated over a matching sub-pixel pattern.
+int steelGlowSamples(float2 p,float2 res) {
+    if(res.y<600.0f) return 16;
+    if(abs(p.x)<.17f && p.y>.27f && p.y<.58f) return 4;
+    if(abs(p.x)<.012f && p.y>-.76f && p.y<.44f) return 2;
+    return 1;
+}
+float4 steelGlow(constant uchar* aresData,float2 p,float z,float time,float pixel,float pulse,float alpha,
+                 texture2d<float> ta,texture2d<float> tb,uint row,bool useTable,int n) {
+    float sumT=0; float3 sumE=0; float2 unused=0;
+    for(int k=0;k<n;k++) {
+        float2 offset=n==16 ? (float2(k%4,k/4)+.5f)/4.0f-.5f
+            : (n==4 ? (k==0 ? float2(-.375f,-.125f) : (k==1 ? float2(.125f,-.375f) : (k==2 ? float2(.375f,.125f) : float2(-.125f,.375f))))
+            : (k==0 ? float2(-.25f,-.25f) : float2(.25f,.25f)));
+        float t=1.0f;
+        sumE+=energyRadianceTable(aresData,p+offset*pixel,z,time,pixel,pulse,t,alpha,unused,false,ta,tb,row,useTable);
+        sumT+=t;
+    }
+    return float4(sumE/float(n),sumT/float(n));
+}
+
+float3 aresBackground(float2 p) {
+    float3 color=float3(.00008f,.00009f,.00012f);
+    color+=float3(.014f,.0105f,.0088f)*exp(-dot(p*float2(1.7f,1.1f),p*float2(1.7f,1.1f)));
+    color+=float3(.009f,.00025f,.00012f)*exp(-dot((p-float2(0,-.22f))*float2(3.1f,2.1f),(p-float2(0,-.22f))*float2(3.1f,2.1f)));
+    return color;
+}
+
+fragment float4 fragment_main(constant uchar* aresData [[buffer(2)]],VertexOut in [[stage_in]],constant float &time [[buffer(0)]],
+                              constant float4 &viewport [[buffer(3)]],texture2d<float> g0t [[texture(0)]],
+                              texture2d<float> g1t [[texture(1)]],texture2d<float> g2t [[texture(2)]]) {
+    float2 res=viewport.zw;
+    float aspect=res.x/res.y;
+    float viewHeight=max(2.0f,1.18f/aspect);
+    float2 p=(in.uv-.5f)*float2(aspect,1)*viewHeight;
+    p.y=-p.y;
+    float pixel=viewHeight/res.y;
+    uint2 texel=min(uint2(in.position.xy*viewport.xy/viewport.zw),uint2(viewport.xy)-1u);
+    float4 g0;
+    if(viewport.x==viewport.z && viewport.y==viewport.w) g0=g0t.read(texel);
+    else {
+        // Reduced animation frames area-filter the native static radiance and coverage.
+        constexpr sampler linear(filter::linear,address::clamp_to_edge);
+        g0=g0t.sample(linear,in.position.xy/viewport.zw);
+    }
+    float4 ga=g1t.read(texel),gb=g2t.read(texel);
+    uint4 ai=uint4(ga*float4(1023,1023,1023,3)+.5f),bi=uint4(gb*255.0f+.5f);
+    uint2 word=uint2(ai.x|(ai.y<<10)|(ai.z<<20)|(ai.w<<30),bi.x|(bi.y<<8)|(bi.z<<16)|(bi.w<<24));
+    bool useTable=emitterTableEnabled(viewport.xy);
+    float cov=useTable && texel.x<TABLE_COLUMNS ? 0.0f : float(getBits(word,58,6))/63.0f;
+    float breathing=.88f+.12f*sin(time*.31f);
+    uint2 pixelIndex=uint2(in.position.xy);
+    float2 quadUV=float2(pixelIndex&~1u)+1.0f;
+    float2 quadP=(quadUV/res-.5f)*float2(aspect,1)*viewHeight; quadP.y=-quadP.y;
+    uint role=(pixelIndex.x&1u)+2u*(pixelIndex.y&1u);
+    float4 mist=aresMistQuad(quadP,time,breathing,role);
+    float3 back=0;
+    if(cov<1.0f) back=(aresBackground(p)*mist.w+mist.xyz+silkFabric(aresData,p,time,pixel))*(1.0f-cov);
+    float3 steelColor=0;
+    float z=-.30f;
+    if(cov>0.0f) {
+        z=ZMIN+ZRANGE*float(getBits(word,20,14))/16383.0f;
+        float3 beta=float3(float(getBits(word,47,4))/15.0f,float(getBits(word,51,4))/15.0f,float(getBits(word,55,2))/3.0f);
+        beta=beta*beta*BETA;
+        steelColor=g0.rgb*(1.0f+(breathing-BREATH_MEAN)*beta/BREATH_MEAN);
+        uint wq=getBits(word,40,7);
+        if(wq>0u) {
+            float weight=exp2(FMIN+FRANGE*float(wq-1u)/126.0f);
+            float3 r=octDecode(float2(getBits(word,0,10),getBits(word,10,10))/1023.0f);
+            float rough=exp2(RMIN+RRANGE*float(getBits(word,34,6))/63.0f);
+            float3 q=float3(p,z);
+            float sweep=sin(time*.085f-.75f);
+            float card=studioSweep(q,r,rough,sweep);
+            if(getBits(word,57,1)!=0u) {
+                // Fins integrate their satin lobe with four offset rays, as in the original bounce.
+                float blurWeight=smoothstep(.16f,.27f,rough);
+                if(blurWeight>0) {
+                    float3 tangent=normalize(cross(r,float3(0,1,0)));
+                    float3 bitangent=cross(r,tangent);
+                    float spread=rough*rough*1.4f;
+                    card=card*(1-blurWeight*2.0f/3.0f)+(studioSweep(q,normalize(r+tangent*spread),rough,sweep)
+                        +studioSweep(q,normalize(r-tangent*spread),rough,sweep)+studioSweep(q,normalize(r+bitangent*spread),rough,sweep)
+                        +studioSweep(q,normalize(r-bitangent*spread),rough,sweep))*(blurWeight/6.0f);
+                }
+            }
+            float3 moving=float3(1.7f,1.72f,1.74f)*card+studioSilk(aresData,q,r,rough,time);
+            steelColor+=weight*moving;
+        }
+    }
+    float3 color;
+    float2 bloomFlow=0;
+    float alpha=1.0f-.70f*cov;
+    if(cov<=0.0f) {
+        float transmission=1.0f;
+        float3 emission=energyRadianceTable(aresData,p,-.30f,time,pixel,breathing,transmission,alpha,bloomFlow,true,g1t,g2t,texel.y,useTable);
+        color=back*transmission+emission;
+    } else if(cov>=1.0f) {
+        float transmission=1.0f;
+        float3 emission=energyRadianceTable(aresData,p,z,time,pixel,breathing,transmission,alpha,bloomFlow,true,g1t,g2t,texel.y,useTable);
+        int n=steelGlowSamples(p,res);
+        if(n>1) {
+            float4 g=steelGlow(aresData,p,z,time,pixel,breathing,alpha,g1t,g2t,texel.y,useTable,n);
+            emission=g.rgb; transmission=g.a;
+        }
+        color=steelColor*transmission+emission;
     } else {
-    for(int k=0;k<taps;k++) {
-        float2 offset=float2(0);
-        if(taps==2) offset=k==0 ? float2(-.25f,-.25f) : float2(.25f,.25f);
-        else if(taps==4) offset=k==0 ? float2(-.375f,-.125f) : (k==1 ? float2(.125f,-.375f) : (k==2 ? float2(.375f,.125f) : float2(-.125f,.375f)));
-        else if(taps==8) offset=float2((float(k)+.5f)/8.0f-.5f,(float((k*5)&7)+.5f)/8.0f-.5f);
-        accumulated+=sceneSample(aresData,p+offset*pixel,time,pixel,pixel/sqrt(float(taps)),mist,cache);
+        float tb=1.0f,ts=1.0f;
+        float3 eb=energyRadianceTable(aresData,p,-.30f,time,pixel,breathing,tb,alpha,bloomFlow,true,g1t,g2t,texel.y,useTable);
+        float3 es=energyRadianceTable(aresData,p,z,time,pixel,breathing,ts,alpha,bloomFlow,false,g1t,g2t,texel.y,useTable);
+        int n=steelGlowSamples(p,res);
+        if(n>1) { float4 g=steelGlow(aresData,p,z,time,pixel,breathing,alpha,g1t,g2t,texel.y,useTable,n); es=g.rgb; ts=g.a; }
+        color=steelColor*ts+cov*es+back*tb+(1.0f-cov)*eb;
     }
-    accumulated/=float(taps);
-    }
-    float3 color=accumulated.xyz+energyBloom(p,time,accumulated.w);
+        // The flicker weights cover the emitters with a flow; the rest of the halo keeps factor 1.
+    float flicker=bloomFlow.y>0 ? bloomFlow.x/(bloomFlow.y*.80f) : 1.0f;
+    color+=float3(1,.006f,.0015f)*(g0.a*breathing*flicker);
     color=filmic(color*.83f);
-    // Sub-code-value dither keeps low red silk gradients smooth in SDR.
     float dither=(hash31(float3(in.position.xy,0))-.5f)/1800.0f;
     color=max(color+dither*sqrt(max(color,float3(.0001f))),0.0f);
     return float4(color,1);
