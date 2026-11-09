@@ -13344,6 +13344,7 @@ float3 silkLevel(constant uchar* aresData,float2 uv,uint level) {
                mix(silkTexel(aresData,i+int2(0,1),level),silkTexel(aresData,i+1,level),f.x),f.y);
 }
 float3 silkFabric(constant uchar* aresData,float2 p,float time,float pixel) {
+    p*=float2(0.74545f,0.58571f); pixel*=0.74545f;
     float clock=time-18.0f;
     float tail=max(abs(p.x)-1.775f,0.0f);
     // Follow the broad sweep of the authored cloth. The two transverse
@@ -15614,7 +15615,7 @@ EnergySource energyTableSource(float y,int channel) {
 constant uint TABLE_COLUMNS=18u;
 bool emitterTableEnabled(float2 size) {
     float aspect=size.x/size.y;
-    float viewHeight=max(2.0f,1.18f/aspect);
+    float viewHeight=(max(2.0f,1.18f/aspect)/0.8200f);
     return size.y>=64.0f && ((float(TABLE_COLUMNS)+.5f)/size.x-.5f)*aspect*viewHeight<-.555f;
 }
 uint2 readWord(texture2d<float> ta,texture2d<float> tb,uint2 texel) {
@@ -15764,7 +15765,7 @@ struct StaticOut { float4 g0 [[color(0)]]; float4 g1 [[color(1)]]; float4 g2 [[c
 fragment StaticOut fragment_static(constant uchar* aresData [[buffer(2)]],VertexOut in [[stage_in]],constant float4 &viewport [[buffer(3)]]) {
     float2 res=viewport.xy;
     float aspect=res.x/res.y;
-    float viewHeight=max(2.0f,1.18f/aspect);
+    float viewHeight=(max(2.0f,1.18f/aspect)/0.8200f);
     float2 p=(in.uv-.5f)*float2(aspect,1)*viewHeight;
     p.y=-p.y;
     float pixel=viewHeight/res.y;
@@ -15925,7 +15926,7 @@ fragment float4 fragment_main(constant uchar* aresData [[buffer(2)]],VertexOut i
                               texture2d<float> g1t [[texture(1)]],texture2d<float> g2t [[texture(2)]]) {
     float2 res=viewport.zw;
     float aspect=res.x/res.y;
-    float viewHeight=max(2.0f,1.18f/aspect);
+    float viewHeight=(max(2.0f,1.18f/aspect)/0.8200f);
     float2 p=(in.uv-.5f)*float2(aspect,1)*viewHeight;
     p.y=-p.y;
     float pixel=viewHeight/res.y;
