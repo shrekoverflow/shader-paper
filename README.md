@@ -10,7 +10,11 @@ https://github.com/user-attachments/assets/ae5789e4-b145-42d4-aa5e-3b1cea606b44
 
 ## The collection
 
-Nine included wallpapers: **Fable 5**, **GPT6-Astra**, **GPT6-Astra-II**, **Ink**, **Light**, **Weather**, **Portal**, **Flight**, and **ARES**.
+The ten included wallpapers are **Fable 5**, **GPT6-Astra**, **GPT6-Astra-II**, **Ink**, **Light**, **Weather**, **Portal**, **Flight**, **ARES**, and **Vigil**.
+
+**Vigil** is a dark particle organism inspired by Kanalo. Across four minutes of animation, a single red particle drifts inward and, later, another briefly turns red inside the current.
+
+![Vigil](docs/previews/Vigil.png)
 
 | Portal | Flight |
 | --- | --- |
@@ -66,7 +70,7 @@ bash scripts/test.sh
 
 Builds compile and render every selected shader at two times and aspect ratios. Tests check clock easing, exact pause and resume, native-resolution settling, measured animation scaling and recovery, retained display frames with no active rendering timer, and wallpaper selection/restore behavior using fixtures.
 
-To measure rendering on your Mac, run `bash scripts/benchmark.sh`. It measures full native rendering for all nine wallpapers at 1440p, 4K, 5K, and attached displays' backing resolutions, without adaptive downscaling. The report at `build/native/render-benchmark.json` separates GPU time from complete frame-rendering time; it excludes the display compositor. Benchmarking does not select or install a wallpaper.
+To measure rendering on your Mac, run `bash scripts/benchmark.sh`. It measures full native rendering for all included wallpapers at 1440p, 4K, 5K, and attached displays' backing resolutions, without adaptive downscaling. The report at `build/native/render-benchmark.json` separates GPU time from complete frame-rendering time; it excludes the display compositor. Benchmarking does not select or install a wallpaper.
 
 | Location | Purpose |
 | --- | --- |
