@@ -11,3 +11,5 @@ Parts of the wallpaper extension's XPC bridge are adapted from [kageroumado/phos
 These third-party licenses apply to their respective components. No project-wide license has been added during extraction.
 
 Portal and Flight were added in September 2026. Portal renders the WorkOS symbol as a magnesium sculpture, with an outline adapted from the official mark on the [WorkOS website](https://workos.com/), viewed September 8, 2026. Its material, lighting, and rendering are original procedural artwork, developed from a generated material concept. It is not an official WorkOS wallpaper. Flight is original procedural artwork. Both shaders are self-contained and require no external image assets or textures.
+
+Proof was added in December 2026. It renders the AgentMail symbol as a struck proof-finish seal, with an outline taken from the official mark on the [AgentMail website](https://agentmail.to/), viewed December 9, 2026. Its geometry, materials, and lighting are original procedural artwork. The slate, polish, frost, and wear maps in `Proof.shaderdata` were generated with an image model and processed into tiling data maps. It is not an official AgentMail wallpaper.

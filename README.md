@@ -10,7 +10,11 @@ https://github.com/user-attachments/assets/ae5789e4-b145-42d4-aa5e-3b1cea606b44
 
 ## The collection
 
-The ten included wallpapers are **Fable 5**, **GPT6-Astra**, **GPT6-Astra-II**, **Ink**, **Light**, **Weather**, **Portal**, **Flight**, **ARES**, and **Vigil**.
+The eleven included wallpapers are **Fable 5**, **GPT6-Astra**, **GPT6-Astra-II**, **Ink**, **Light**, **Weather**, **Portal**, **Flight**, **ARES**, **Vigil**, and **Proof**.
+
+**Proof** strikes the [AgentMail](https://agentmail.to/) mark as a proof-finish nickel seal on honed basalt: frosted relief with polished chamfers on a convex mirror field, an engine-turned guilloché ring, a raised rim and a reeded edge. A tall softbox swings behind the seal, so its reflection sweeps across the mirror field; drifting strip and kicker lights trace the bevels, and low window light through venetian blinds glides across the slate and the frosted relief. The relief, materials and slate are ray-cast once per display size; slate, polish, frost and handling-wear maps ship beside the shader in `Proof.shaderdata`.
+
+![Proof](docs/previews/Proof.png)
 
 **Vigil** is a dark particle organism inspired by Kanalo. Across four minutes of animation, a single red particle drifts inward and, later, another briefly turns red inside the current.
 
