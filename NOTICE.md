@@ -18,4 +18,6 @@ Vercel X is an unofficial Metal port of the [Vercel X membership card](https://v
 
 Watermark was added in December 2026. It shows the Okta aura and the Auth0 shield as watermarks in a sheet of laid paper, with outlines traced from the logos in the header of the [Okta website](https://www.okta.com/), viewed December 12, 2026. `scripts/trace_watermark.py` holds the published path data and the tracing. The paper, light, and rendering are original procedural artwork, and the shader needs no external assets. It is not an official Okta or Auth0 wallpaper.
 
+Perspectives was added in December 2026. It interprets Astra’s portrait of Belisarius as independently moving pieces of silvered glass. The cuts, facial details, armour and light are drawn procedurally in Metal. The shader uses no image assets.
+
 The app icon artwork in `Resources/AppIcon.png` was generated with an image model (GPT-6.2 Sol) from a written brief in December 2026. The build masks it to the macOS icon shape.

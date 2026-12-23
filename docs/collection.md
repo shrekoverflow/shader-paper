@@ -12,10 +12,10 @@
 | ![Portal](previews/Portal.png) | ![Flight](previews/Flight.png) |
 | Daylight moves across the magnesium [WorkOS](https://workos.com/) mark. | Airliners leave fine trails across sunlit clouds. |
 
-| Watermark | Vigil |
-| --- | --- |
-| ![Watermark](previews/Watermark.png) | ![Vigil](previews/Vigil.png) |
-| Light reveals the [Okta](https://www.okta.com/) and [Auth0](https://auth0.com/) marks in a sheet of paper. | A single red particle drifts into the current. |
+| Watermark | Vigil | Perspectives |
+| --- | --- | --- |
+| ![Watermark](previews/Watermark.png) | ![Vigil](previews/Vigil.png) | ![Two profiles and a curved shoulder of silver scales](previews/Perspectives.png) |
+| Light reveals the [Okta](https://www.okta.com/) and [Auth0](https://auth0.com/) marks in a sheet of paper. | A single red particle drifts into the current. | A second gaze comes into focus as the silvered glass turns. |
 
 | Ink | Light | Weather |
 | --- | --- | --- |
